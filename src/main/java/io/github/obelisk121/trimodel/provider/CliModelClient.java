@@ -869,19 +869,16 @@ public final class CliModelClient implements ModelClient {
 
         if ("agy".equals(canonical)) {
             // Antigravity CLI uses -p "{prompt}" (rejects -o and empty -p "").
+            // Note: agy model slugs already encode their effort tier (e.g. gemini-4-neon-high, gemini-4-neon-medium),
+            // so --effort MUST NOT be combined with --model (agy rejects "--model <m> --effort <e>" with exit code 1).
             // For workspace runs (!cleanDirs.isEmpty()), use --output-format stream-json so every tool/thought step
-            // streams NDJSON heartbeats to stdout (preventing silent stdout timeout kills) and --effort medium to avoid
-            // excessive 70-step repo crawls on review/audit turns.
+            // streams NDJSON heartbeats to stdout (preventing silent stdout timeout kills).
             boolean hasPromptPlaceholder = out.stream().anyMatch(t -> t.contains("{prompt}"));
             if (out.isEmpty() || !hasPromptPlaceholder) {
                 List<String> agyArgs = new ArrayList<>();
                 agyArgs.add("--output-format");
                 agyArgs.add(cleanDirs.isEmpty() ? "text" : "stream-json");
                 agyArgs.add("--disable-slash-commands");
-                if (!cleanDirs.isEmpty()) {
-                    agyArgs.add("--effort");
-                    agyArgs.add("medium");
-                }
                 if (concreteModel) {
                     agyArgs.add("--model");
                     agyArgs.add(selectedModelId.trim());
@@ -910,10 +907,6 @@ public final class CliModelClient implements ModelClient {
                 }
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
                 int insertPos = findAgyFlagInsertIndex(out);
-                if (!containsFlag(out, "--effort")) {
-                    out.add(insertPos++, "--effort");
-                    out.add(insertPos++, "medium");
-                }
                 for (String dir : cleanDirs) {
                     if (!existingAddDirs.contains(dir)) {
                         out.add(insertPos++, "--add-dir");
@@ -925,6 +918,22 @@ public final class CliModelClient implements ModelClient {
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
                 out.add(0, selectedModelId.trim());
                 out.add(0, "--model");
+            }
+            // Strip any --effort flag when --model is present so agy never fails with "--model X conflicts with --effort=Y"
+            if (containsFlag(out, "--model", "-m")) {
+                for (int i = 0; i < out.size(); ) {
+                    String tok = out.get(i);
+                    if ("--effort".equals(tok)) {
+                        out.remove(i);
+                        if (i < out.size() && !out.get(i).startsWith("-")) {
+                            out.remove(i);
+                        }
+                    } else if (tok.startsWith("--effort=")) {
+                        out.remove(i);
+                    } else {
+                        i++;
+                    }
+                }
             }
             return out;
         }

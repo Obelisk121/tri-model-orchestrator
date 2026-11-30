@@ -335,8 +335,6 @@ def invoke_provider(
             stdin_bytes = combined.encode("utf-8")
         else:
             cmd = [handle.executable, "--output-format", "text", "--disable-slash-commands"]
-            if valid_dirs:
-                cmd.extend(["--effort", "medium"])
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
             for d in valid_dirs:

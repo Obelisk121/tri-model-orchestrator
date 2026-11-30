@@ -1216,7 +1216,7 @@ public final class TriModelPluginTestSuite {
         assertEquals("/opt/repo/common", codexArgs.get(codexAddIdx + 1), "Codex secondary --add-dir value");
         assertEquals("-", codexArgs.get(codexArgs.size() - 1), "Codex stdin '-' stays at final positional slot");
 
-        // 4. Google Antigravity (agy) CLI arg normalization (stream-json + --effort medium + --add-dir before -p "{prompt}")
+        // 4. Google Antigravity (agy) CLI arg normalization (stream-json + --add-dir before -p "{prompt}", NEVER --effort with --model)
         List<String> agyArgs = CliModelClient.normalizeArgsForExecution(
                 ModelProviderType.GEMINI, "agy",
                 List.of("--output-format", "text", "--disable-slash-commands", "-p", "{prompt}"),
@@ -1224,13 +1224,21 @@ public final class TriModelPluginTestSuite {
         int agyAddIdx = agyArgs.indexOf("--add-dir");
         int agyPromptFlagIdx = agyArgs.indexOf("-p");
         int agyFormatIdx = agyArgs.indexOf("--output-format");
-        int agyEffortIdx = agyArgs.indexOf("--effort");
         assertTrue(agyAddIdx >= 0 && agyAddIdx < agyPromptFlagIdx, "agy places --add-dir before -p flag");
         assertEquals("/opt/repo/waypost", agyArgs.get(agyAddIdx + 1), "agy --add-dir path");
         assertEquals("stream-json", agyArgs.get(agyFormatIdx + 1),
                 "agy upgrades workspace runs to stream-json for live step heartbeats");
-        assertTrue(agyEffortIdx >= 0 && "medium".equals(agyArgs.get(agyEffortIdx + 1)),
-                "agy injects --effort medium for bounded workspace runs");
+        assertTrue(!agyArgs.contains("--effort"),
+                "agy must NEVER pass --effort alongside --model (agy model slugs already encode effort tier and reject --effort)");
+
+        // Even if a user/config included --effort or --effort=medium, normalizeArgsForExecution must strip it when --model is set
+        List<String> agyStrippedEffort = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.GEMINI, "agy",
+                List.of("--output-format", "text", "--effort", "medium", "--effort=low", "-p", "{prompt}"),
+                "gemini-4-neon-high", List.of("/opt/repo/waypost"));
+        assertTrue(!agyStrippedEffort.contains("--effort")
+                        && agyStrippedEffort.stream().noneMatch(a -> a.startsWith("--effort=")),
+                "agy strips conflicting --effort flags whenever --model is present: " + agyStrippedEffort);
 
         // Verify agy stream-json NDJSON parser extracts final response, real token counts, and partial text_delta
         String agyNdjsonSuccess = """
@@ -1276,6 +1284,36 @@ public final class TriModelPluginTestSuite {
             ModelResponse wsRes = pwdClient.generate(wsReq, () -> false);
             assertTrue(wsRes.success(), "CLI with workspace dir succeeded: " + wsRes.errorMessage());
             assertEquals(realTemp, wsRes.content().trim(), "CLI subprocess executed inside authorized working directory");
+
+            // 6. Live end-to-end execution check against installed agy binary with gemini-4-neon-high + workspace --add-dir
+            String resolvedAgy = CliModelClient.resolveExecutable("agy");
+            if (resolvedAgy != null) {
+                CliModelClient liveAgyClient = new CliModelClient(
+                        ModelProviderType.GEMINI,
+                        "agy",
+                        ModelProviderType.GEMINI.getDefaultCliArgs(),
+                        "gemini-4-neon-high",
+                        "cli:agy/gemini-4-neon-high"
+                );
+                ModelRequest liveAgyReq = new ModelRequest(
+                        "Reply concisely.",
+                        "Do not call any tools. Reply with the single word: PONG_LIVE",
+                        List.of(),
+                        256,
+                        30,
+                        realTemp,
+                        List.of(realTemp)
+                );
+                ModelResponse liveAgyRes = liveAgyClient.generate(liveAgyReq, () -> false);
+                assertTrue(liveAgyRes.success(),
+                        "Live agy CLI with gemini-4-neon-high + workspace --add-dir must succeed without flag errors: "
+                                + liveAgyRes.errorMessage());
+                assertTrue(liveAgyRes.content().contains("PONG_LIVE"),
+                        "Live agy stream-json parsed response text: " + liveAgyRes.content());
+                assertTrue(liveAgyRes.inputTokens() > 0 && liveAgyRes.outputTokens() > 0,
+                        "Live agy stream-json captured non-zero token usage (" + liveAgyRes.inputTokens()
+                                + " in / " + liveAgyRes.outputTokens() + " out)");
+            }
         } finally {
             Files.deleteIfExists(tempWorkspace);
         }

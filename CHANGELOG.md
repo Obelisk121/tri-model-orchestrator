@@ -4,6 +4,14 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.3] - 2026-11-30
+
+### Fixed
+- **Fixed Google Antigravity (`agy`) `--model` / `--effort` Flag Conflict (`CliModelClient`):**
+  - Removed `--effort` injection on `agy` runs because `agy` model slugs already encode their effort suffix (`gemini-4-neon-high`, `gemini-4-neon-medium`, `gemini-4-neon-low`) and `agy` rejects combining `--model` with `--effort` (`invalid model selection: --model gemini-4-neon-high conflicts with --effort=medium`).
+  - Added defensive stripping of any `--effort` / `--effort=...` flag whenever `--model` is passed to `agy`.
+  - Added flag-conflict unit assertions and a live end-to-end `CliModelClient.generate(...)` integration test against the installed `agy` binary (`gemini-4-neon-high` with `--output-format stream-json` and `--add-dir`) in `TriModelPluginTestSuite`.
+
 ## [1.6.2] - 2026-11-30
 
 ### Fixed & Optimized

@@ -12,7 +12,7 @@ compatibility: >-
   GitHub Copilot, Codex CLI, Google Antigravity, and CI pipelines with python3.
 metadata:
   author: Oto Abaiadze
-  version: "1.6.2"
+  version: "1.6.3"
   category: code-review-verification
 ---
 

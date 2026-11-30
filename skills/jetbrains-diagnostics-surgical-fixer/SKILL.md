@@ -12,7 +12,7 @@ compatibility: >-
   Codex CLI, and Google Antigravity using python3 stdlib only.
 metadata:
   author: Oto Abaiadze
-  version: "1.6.2"
+  version: "1.6.3"
   category: jetbrains-debugging-and-fixes
 ---
 
