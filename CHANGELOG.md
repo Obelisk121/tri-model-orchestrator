@@ -4,6 +4,21 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-11-30
+
+### Added & Fixed
+- **Workspace Path Approval & CLI Directory Authorization (`WorkspacePathService`, `PathApprovalDialog`, `CliModelClient`):**
+  - Fixed local CLI execution (`claude`, `codex`, `agy`) running inside `user.home` without target path permissions when auditing or fixing repositories outside `$HOME`.
+  - Subprocesses now execute in the primary authorized workspace directory and pass explicit read-only directory authorization flags:
+    - **Claude (`claude`):** `--add-dir <dir>` + `--allowedTools "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)"` + `--disallowedTools "Write,Edit,NotebookEdit"`.
+    - **ChatGPT (`codex`):** `-C <primaryDir>` + `--add-dir <extraDir>` alongside `-s read-only`.
+    - **Gemini (`agy`):** repeatable `--add-dir <dir>` before `-p`.
+  - Added `Project Path` toggle in the Tool Window, upgraded **+ Add Files / Folders** to support directories, added **Project View** right-click context actions (`ProjectViewPopupMenu`) for folders/files, and added pre-flight prompt path detection + interactive `PathApprovalDialog` (blocking system/credential paths like `/etc`, `/usr`, `~/.ssh`, `~/.aws`, and `.env`).
+  - Added secret-safe bounded workspace snapshots for REST API models and zero-editor folder audits/bug-fixes, plus target-root-aware Diff Preview and Apply Changes (`CodeApplyService`, `ApplyChangesDialog`).
+- **Production Hardened Agent Skills & Portable Agensi.io Skill Suite:**
+  - Added 3 new composable orchestrator skills (`SURGICAL_MINIMAL_DIFF`, `SECURITY_THREAT_GUARD`, `REGRESSION_TEST_PROOF`) and the **Production Hardened (All 8 Skills)** preset.
+  - Added 6 portable Agent Skills under `skills/` (including `tri_orchestrate.py` with `-C / --workspace` and `--add-dir` support) and `scripts/package-agensi-skills.sh`.
+
 ## [1.5.0] - 2026-11-28
 
 ### Changed & Removed

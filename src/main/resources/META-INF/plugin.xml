@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>io.github.obelisk121.trimodel</id>
     <name>Tri-Model AI Orchestrator</name>
-    <version>1.5.0</version>
+    <version>1.6.0</version>
     <vendor email="oabaiadze@gmail.com" url="https://github.com/Obelisk121/tri-model-orchestrator">Oto Abaiadze</vendor>
     <idea-version since-build="242"/>
 
@@ -23,6 +23,11 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <b>1.6.0</b>
+    <ul>
+      <li><b>Workspace Path Approval &amp; CLI Directory Authorization (Audit &amp; Bug Fix):</b> Launches <code>claude</code>, <code>codex</code>, and <code>agy</code> inside the authorized target directory (instead of <code>user.home</code>) with explicit read-only workspace flags (<code>claude --add-dir ... --allowedTools ... --disallowedTools Write,Edit,NotebookEdit</code>, <code>codex exec -C ... --add-dir ... -s read-only</code>, <code>agy --add-dir ...</code>). Detects unapproved paths referenced in prompts (e.g. <code>/opt/repo/...</code>), prompts for explicit user approval via <code>PathApprovalDialog</code>, supports <b>+ Add Files / Folders</b> and <b>Project View</b> folder context-menu actions, collects secret-safe bounded snapshots for REST API / zero-editor runs, and resolves Diff &amp; Apply paths against the target root.</li>
+      <li><b>Production Hardened Agent Skills &amp; Portable Agensi Skill Suite:</b> Added 3 new composable orchestrator skills (<i>Surgical Blast-Radius &amp; Compatibility</i>, <i>Security &amp; Secret-Boundary Guard</i>, and <i>Executable Regression &amp; Boundary Test Proof</i>), the 8-skill <b>Production Hardened</b> preset, and 6 standalone portable Agent Skills under <code>skills/</code>.</li>
+    </ul>
     <b>1.5.0</b>
     <ul>
       <li><b>Full Refactor to Google Antigravity CLI (<code>agy</code>):</b> Completely removed retired legacy <code>gemini</code> CLI code paths and workarounds in favor of Google Antigravity CLI (<code>agy</code>) for Google Gemini Browser Sign-In, live model discovery (<code>agy models</code> filtered to Gemini models), and non-interactive execution.</li>

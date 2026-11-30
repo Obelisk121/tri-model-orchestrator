@@ -12,7 +12,7 @@ compatibility: >-
   keys, or parallel blind subagents.
 metadata:
   author: Oto Abaiadze
-  version: "1.5.0"
+  version: "1.6.0"
   category: multi-agent-consensus
 ---
 

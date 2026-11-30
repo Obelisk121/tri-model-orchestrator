@@ -11,7 +11,7 @@ compatibility: >-
   CI workflows using python3 stdlib scripts (optional claude/codex/agy CLIs or API keys).
 metadata:
   author: Oto Abaiadze
-  version: "1.5.0"
+  version: "1.6.0"
   category: security-and-code-audit
 ---
 
