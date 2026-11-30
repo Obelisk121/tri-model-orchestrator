@@ -352,8 +352,8 @@ public final class WorkspacePathService {
             return new DirectorySnapshot("", "", List.of(), 0, false);
         }
         Path canonicalRoot = toCanonicalNioPath(rootDir);
-        int fileLimit = maxFilesToAttach <= 0 ? DEFAULT_MAX_SNAPSHOT_FILES : maxFilesToAttach;
-        int charBudget = maxTotalChars <= 0 ? DEFAULT_MAX_SNAPSHOT_TOTAL_CHARS : maxTotalChars;
+        int fileLimit = Math.max(0, maxFilesToAttach);
+        int charBudget = Math.max(0, maxTotalChars);
 
         List<Path> discovered = new ArrayList<>();
         boolean[] walkTruncated = new boolean[]{false};
@@ -653,10 +653,7 @@ public final class WorkspacePathService {
             return true;
         }
         int dot = name.lastIndexOf('.');
-        if (dot >= 0 && BINARY_EXTENSIONS.contains(name.substring(dot + 1))) {
-            return true;
-        }
-        return isLikelyBinaryContent(file);
+        return dot >= 0 && BINARY_EXTENSIONS.contains(name.substring(dot + 1));
     }
 
     private static boolean isLikelyBinaryContent(Path file) {

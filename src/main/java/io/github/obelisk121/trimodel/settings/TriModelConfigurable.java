@@ -223,7 +223,7 @@ public final class TriModelConfigurable implements SearchableConfigurable {
         skillSecurityGuardCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
         skillRegressionProofCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
 
-        timeoutSpinner = new JSpinner(new SpinnerNumberModel(120, 15, 600, 15));
+        timeoutSpinner = new JSpinner(new SpinnerNumberModel(300, 15, 1800, 30));
         maxTokensSpinner = new JSpinner(new SpinnerNumberModel(8192, 512, 65536, 512));
 
         customInstructionsArea = new JBTextArea(4, 40);

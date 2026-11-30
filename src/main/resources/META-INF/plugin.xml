@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>io.github.obelisk121.trimodel</id>
     <name>Tri-Model AI Orchestrator</name>
-    <version>1.6.0</version>
+    <version>1.6.1</version>
     <vendor email="oabaiadze@gmail.com" url="https://github.com/Obelisk121/tri-model-orchestrator">Oto Abaiadze</vendor>
     <idea-version since-build="242"/>
 
@@ -23,6 +23,12 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <b>1.6.1</b>
+    <ul>
+      <li><b>Lightweight CLI Context &amp; Zero-Read Tree Discovery:</b> When using local CLIs (<code>claude</code>, <code>codex</code>, <code>agy</code>), folder audits now pass only the compact 1&ndash;2 KB <b>Workspace File Tree</b> instead of duplicating 120 KB of inline file dumps in the prompt, and directory tree scanning uses metadata-only checks without opening file streams.</li>
+      <li><b>Adaptive CLI Timeouts, Heartbeat Extension &amp; Ephemeral Flags:</b> Raised default timeout from 120s to <b>300s</b> (with automatic migration of saved 120s defaults and a <b>360s</b> floor for workspace CLI runs), added a 90s activity heartbeat extension while stdout/stderr is streaming (with partial-output salvage), added <code>--no-session-persistence</code> and <code>--disable-slash-commands</code> to headless <code>claude -p</code> runs, and added a 30s PATH/executable resolution cache to eliminate EDT filesystem scans.</li>
+      <li><b>Fail-Fast Audit Synthesis &amp; UI Responsiveness:</b> Skips Stage 4 Audit Synthesizer if all Round-1 audit lenses fail, keeps Round-1 audit lenses focused on concise patch snippets, pre-compiles all EDT Markdown regexes, adds a live elapsed-seconds counter in the status bar, and updates Quick preset buttons when switching modes.</li>
+    </ul>
     <b>1.6.0</b>
     <ul>
       <li><b>Workspace Path Approval &amp; CLI Directory Authorization (Audit &amp; Bug Fix):</b> Launches <code>claude</code>, <code>codex</code>, and <code>agy</code> inside the authorized target directory (instead of <code>user.home</code>) with explicit read-only workspace flags (<code>claude --add-dir ... --allowedTools ... --disallowedTools Write,Edit,NotebookEdit</code>, <code>codex exec -C ... --add-dir ... -s read-only</code>, <code>agy --add-dir ...</code>). Detects unapproved paths referenced in prompts (e.g. <code>/opt/repo/...</code>), prompts for explicit user approval via <code>PathApprovalDialog</code>, supports <b>+ Add Files / Folders</b> and <b>Project View</b> folder context-menu actions, collects secret-safe bounded snapshots for REST API / zero-editor runs, and resolves Diff &amp; Apply paths against the target root.</li>

@@ -16,6 +16,10 @@ public final class MarkdownHtmlRenderer {
     private static final Pattern INLINE_CODE = Pattern.compile("`([^`]+)`");
     private static final Pattern BOLD = Pattern.compile("\\*\\*([^*]+)\\*\\*");
     private static final Pattern ITALIC = Pattern.compile("(?<!\\*)\\*([^*]+)\\*(?!\\*)");
+    private static final Pattern HR_LINE = Pattern.compile("^[-*_]{3,}$");
+    private static final Pattern BULLET_LINE = Pattern.compile("^[-*+]\\s+.*");
+    private static final Pattern NUMBERED_LINE = Pattern.compile("^\\d+\\.\\s+(.*)$");
+    private static final Pattern TABLE_SEP_CHARS = Pattern.compile("[|:\\-\\s]");
 
     private MarkdownHtmlRenderer() {
     }
@@ -128,7 +132,7 @@ public final class MarkdownHtmlRenderer {
                 continue;
             }
 
-            if (trimmed.matches("^[-*_]{3,}$")) {
+            if (HR_LINE.matcher(trimmed).matches()) {
                 inUl = closeList(html, inUl, "ul");
                 inOl = closeList(html, inOl, "ol");
                 html.append("<hr/>");
@@ -160,7 +164,7 @@ public final class MarkdownHtmlRenderer {
                 continue;
             }
 
-            if (trimmed.matches("^[-*+]\\s+.*")) {
+            if (BULLET_LINE.matcher(trimmed).matches()) {
                 inOl = closeList(html, inOl, "ol");
                 if (!inUl) {
                     html.append("<ul>");
@@ -171,14 +175,14 @@ public final class MarkdownHtmlRenderer {
                 continue;
             }
 
-            if (trimmed.matches("^\\d+\\.\\s+.*")) {
+            Matcher numMatcher = NUMBERED_LINE.matcher(trimmed);
+            if (numMatcher.matches()) {
                 inUl = closeList(html, inUl, "ul");
                 if (!inOl) {
                     html.append("<ol>");
                     inOl = true;
                 }
-                String item = trimmed.replaceFirst("^\\d+\\.\\s+", "");
-                html.append("<li>").append(formatInline(item)).append("</li>");
+                html.append("<li>").append(formatInline(numMatcher.group(1))).append("</li>");
                 i++;
                 continue;
             }
@@ -205,7 +209,7 @@ public final class MarkdownHtmlRenderer {
     }
 
     private static boolean isTableSeparator(String line) {
-        return line.startsWith("|") && line.endsWith("|") && line.replaceAll("[|:\\-\\s]", "").isEmpty();
+        return line.startsWith("|") && line.endsWith("|") && TABLE_SEP_CHARS.matcher(line).replaceAll("").isEmpty();
     }
 
     private static void renderTable(StringBuilder html, List<String> rows) {

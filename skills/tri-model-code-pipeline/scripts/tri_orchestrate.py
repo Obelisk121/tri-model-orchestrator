@@ -293,7 +293,14 @@ def invoke_provider(
         cmd: List[str]
         stdin_bytes: Optional[bytes] = None
         if handle.provider == "claude":
-            cmd = [handle.executable, "-p", "--output-format", "text"]
+            cmd = [
+                handle.executable,
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+            ]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
             for d in valid_dirs:
@@ -333,17 +340,18 @@ def invoke_provider(
                 cmd.extend(["--add-dir", d])
             cmd.extend(["-p", combined])
 
+        eff_timeout = max(360, timeout_s) if valid_dirs else max(15, timeout_s)
         try:
             proc = subprocess.run(
                 cmd,
                 cwd=run_cwd,
                 input=stdin_bytes,
                 capture_output=True,
-                timeout=max(15, timeout_s),
+                timeout=eff_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return False, "", f"CLI '{handle.provider}' timed out after {timeout_s}s"
+            return False, "", f"CLI '{handle.provider}' timed out after {eff_timeout}s"
         except OSError as exc:
             return False, "", f"Failed to execute CLI '{handle.executable}': {exc}"
 
@@ -520,6 +528,7 @@ def format_attachments(
     primary_root: Path,
     authorized_roots: Sequence[Path],
     include_dir_snapshot: bool = False,
+    attach_dir_file_bodies: bool = True,
 ) -> str:
     root = primary_root.resolve()
     allowed = [r.resolve() for r in authorized_roots] if authorized_roots else [root]
@@ -533,6 +542,7 @@ def format_attachments(
         f"- **Output Rule:** Emit any proposed file edits using `### FILE: relative/path` relative to `{root}`."
     ]
 
+    max_dir_files = 18 if attach_dir_file_bodies else 0
     attached_blocks: List[str] = []
     for raw_path in files:
         cand = Path(raw_path).expanduser()
@@ -540,7 +550,7 @@ def format_attachments(
         if not any(target == ar or ar in target.parents for ar in allowed):
             raise ValueError(f"Refusing path outside authorized workspace roots: {raw_path}")
         if target.is_dir():
-            tree_list, dir_files = _collect_safe_dir_files(target)
+            tree_list, dir_files = _collect_safe_dir_files(target, max_files=max_dir_files)
             if tree_list:
                 attached_blocks.append(f"### Directory Tree (`{target.name}`)\n```\n" + "\n".join(tree_list) + "\n```\n")
             for rel, text in dir_files:
@@ -555,7 +565,7 @@ def format_attachments(
         attached_blocks.append(f"### File: `{rel_label}`\n```\n{text}\n```\n")
 
     if not attached_blocks and include_dir_snapshot and root.is_dir():
-        tree_list, dir_files = _collect_safe_dir_files(root)
+        tree_list, dir_files = _collect_safe_dir_files(root, max_files=max_dir_files)
         if tree_list:
             attached_blocks.append(f"### Workspace Tree (`{root.name}`)\n```\n" + "\n".join(tree_list) + "\n```\n")
         for rel, text in dir_files:
@@ -903,6 +913,8 @@ def execute_workflow(
             ]
             audits = [f.result() for f in futs]
         stages.extend(audits)
+        if not any(a.success for a in audits):
+            return "All audit models failed or timed out.", stages
 
         synth = pick_role(providers, roles["chair"])
         synth_lines = [base_prompt, "## Blind Parallel Audits to Cross-Verify Against Actual Source Code"]
@@ -1020,7 +1032,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--chatgpt-model", default="")
     p.add_argument("--gemini-model", default="")
     p.add_argument("--max-rounds", type=int, default=2, help="Max review rounds in loop mode (1-4).")
-    p.add_argument("--timeout", type=int, default=120, help="Per-stage timeout in seconds.")
+    p.add_argument("--timeout", type=int, default=300, help="Per-stage timeout in seconds (default 300s).")
     p.add_argument("--max-tokens", type=int, default=8192, help="Max output tokens for REST API calls.")
     p.add_argument("--output", "-o", default="", help="Write final Markdown report/output to path.")
     p.add_argument("--extract-dir", default="", help="Extract `### FILE:` blocks safely into directory.")
@@ -1083,7 +1095,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         any_api_provider = any(h.transport == "api" for h in providers.values())
         include_snapshot = (not args.file) and (any_api_provider or bool(args.workspace) or bool(args.add_dir))
-        context_block = format_attachments(args.file, primary_root, authorized_roots, include_snapshot)
+        context_block = format_attachments(
+            args.file,
+            primary_root,
+            authorized_roots,
+            include_snapshot,
+            attach_dir_file_bodies=any_api_provider,
+        )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

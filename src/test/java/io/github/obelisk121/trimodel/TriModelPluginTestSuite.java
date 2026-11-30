@@ -984,6 +984,7 @@ public final class TriModelPluginTestSuite {
         assertEquals("", migratedGpt.modelId, "Legacy hardcoded CLI model cleared for ChatGPT");
         assertTrue(migratedGpt.cliArgs.contains("--skip-git-repo-check"), "Legacy Codex args migrated");
         assertTrue(migratedGem.oauthScopes.contains("cloud-platform"), "Legacy Gemini OAuth scope migrated");
+        assertEquals(300, settings.getRequestTimeoutSeconds(), "Legacy 120s timeout migrated to 300s default");
     }
 
     private static void testCrossPlatformPathAndExecutableDetection() throws Exception {
@@ -1181,6 +1182,12 @@ public final class TriModelPluginTestSuite {
                 ModelProviderType.CLAUDE, "claude", List.of("-p", "--output-format", "text"),
                 "claude-sonnet-5-5", List.of("/opt/repo/waypost", "/opt/repo/common"));
         assertTrue(claudeArgs.contains("--add-dir"), "Claude injects --add-dir");
+        assertTrue(claudeArgs.contains("--no-session-persistence"), "Claude injects --no-session-persistence for fast ephemeral execution");
+        assertTrue(claudeArgs.contains("--disable-slash-commands"), "Claude injects --disable-slash-commands for workspace runs");
+        assertEquals(360, CliModelClient.computeEffectiveCliTimeoutSeconds(120, true),
+                "Workspace CLI runs enforce 360s adaptive timeout floor");
+        assertEquals(45, CliModelClient.computeEffectiveCliTimeoutSeconds(45, false),
+                "Non-workspace CLI calls preserve explicit timeout");
         int firstAddDir = claudeArgs.indexOf("--add-dir");
         assertEquals("/opt/repo/waypost", claudeArgs.get(firstAddDir + 1), "Claude first --add-dir matches primary");
         assertTrue(claudeArgs.contains("--allowedTools"), "Claude injects read-only --allowedTools");
@@ -1289,6 +1296,12 @@ public final class TriModelPluginTestSuite {
                     "Snapshot attaches router.py");
             assertTrue(snap.attachments().stream().noneMatch(a -> a.content().contains("do_not_leak_123456")),
                     "Secret .env content never leaked into snapshot attachments");
+
+            // Tree-only lightweight snapshot mode for LOCAL_CLI providers (0 file bodies read)
+            WorkspacePathService.DirectorySnapshot treeOnly =
+                    WorkspacePathService.collectDirectorySnapshot(repoRoot, 0, 0);
+            assertTrue(treeOnly.treeMarkdown().contains("src/waypost/router.py"), "Tree-only snapshot still builds workspace tree");
+            assertTrue(treeOnly.attachments().isEmpty(), "Tree-only snapshot attaches 0 file bodies for lightweight CLI prompts");
         } finally {
             try (var walk = Files.walk(fakeHome)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
@@ -1346,6 +1359,31 @@ public final class TriModelPluginTestSuite {
                             && r.userPrompt().contains("/opt/repo/waypost"),
                     "Every stage prompt includes Authorized Workspace Paths header");
         }
+
+        // Verify DEEP_ANALYSIS skips Stage 4 (Audit Synthesizer) when all 3 Round-1 audit lenses fail
+        Map<ModelProviderType, ModelClient> failingMocks = new EnumMap<>(ModelProviderType.class);
+        for (ModelProviderType t : ModelProviderType.values()) {
+            failingMocks.put(t, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return t;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "fail-" + t.name();
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    return ModelResponse.error(t, getModelId(), "Timed out", 100);
+                }
+            });
+        }
+        OrchestrationResult failedAudit = new OrchestrationEngine(failingMocks)
+                .execute("Audit /opt/repo/waypost", auditOpts, OrchestrationListener.NO_OP, () -> false);
+        assertEquals(3, failedAudit.stages().size(),
+                "DEEP_ANALYSIS must NOT launch Stage 4 Synthesizer when all 3 Round-1 audit lenses fail");
     }
 
     private static ModelClient stub(ModelProviderType type, java.util.function.Function<ModelRequest, String> fn) {

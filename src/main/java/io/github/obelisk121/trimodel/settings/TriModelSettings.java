@@ -30,7 +30,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 )
 public final class TriModelSettings implements PersistentStateComponent<TriModelSettings.State> {
 
-    private static final int CURRENT_SCHEMA_VERSION = 5;
+    private static final int CURRENT_SCHEMA_VERSION = 6;
+    public static final int DEFAULT_REQUEST_TIMEOUT_SECONDS = 300;
     private static final Set<String> LEGACY_HARDCODED_DEFAULTS = Set.of(
             "claude-sonnet-5-5",
             "gpt-6.2-sol",
@@ -62,7 +63,7 @@ public final class TriModelSettings implements PersistentStateComponent<TriModel
         public int maxReviewRounds = 2;
         public boolean councilCrossCritique = true;
         public AgentSkillConfig agentSkills = AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE);
-        public int requestTimeoutSeconds = 120;
+        public int requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
         public int maxOutputTokens = 8192;
         public String customSystemInstructions = "";
     }
@@ -133,11 +134,14 @@ public final class TriModelSettings implements PersistentStateComponent<TriModel
                 s.gemini.oauthScopes != null ? s.gemini.oauthScopes.trim() : "")) {
             s.gemini.oauthScopes = ModelProviderType.GEMINI.getDefaultOAuthScopes();
         }
-        // Clear legacy hardcoded CLI defaults when upgrading from older plugin versions
+        // Clear legacy hardcoded CLI defaults and migrate legacy 120s timeout when upgrading from older plugin versions
         if (s.schemaVersion < CURRENT_SCHEMA_VERSION) {
             clearLegacyHardcodedCliModel(s.claude);
             clearLegacyHardcodedCliModel(s.chatgpt);
             clearLegacyHardcodedCliModel(s.gemini);
+            if (s.requestTimeoutSeconds <= 120) {
+                s.requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
+            }
             s.schemaVersion = CURRENT_SCHEMA_VERSION;
         }
         if (s.defaultMode == null) s.defaultMode = OrchestrationMode.PIPELINE;
@@ -251,7 +255,7 @@ public final class TriModelSettings implements PersistentStateComponent<TriModel
     }
 
     public void setRequestTimeoutSeconds(int timeoutSeconds) {
-        state.requestTimeoutSeconds = Math.max(15, Math.min(600, timeoutSeconds));
+        state.requestTimeoutSeconds = Math.max(15, Math.min(1800, timeoutSeconds));
     }
 
     public int getMaxOutputTokens() {

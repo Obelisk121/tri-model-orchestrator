@@ -350,8 +350,9 @@ public final class PromptTemplates {
                 Tag every finding with [CRITICAL], [HIGH], [MEDIUM], or [LOW]. For each finding provide:
                 - Exact file path, symbol name, and line number(s)
                 - Concrete trigger input or failure sequence
-                - Precise impact and exact code fix
-                Do not invent speculative findings without evidence in the attached code; clearly label any unconfirmed risk as [UNPROVEN].
+                - Precise impact and a concise, targeted code fix snippet (do NOT rewrite entire unchanged files in this lens stage)
+                When auditing a multi-file directory, use the Workspace Tree and targeted file/grep reads to focus on high-risk source modules efficiently.
+                Do not invent speculative findings without evidence in the code; clearly label any unconfirmed risk as [UNPROVEN].
                 """.formatted(lensName, lensChecklist), skills, false, custom);
     }
 

@@ -4,6 +4,21 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-11-30
+
+### Changed, Fixed & Optimized
+- **Lightweight CLI Context & Zero-Read Tree Discovery:**
+  - When all active providers use `LOCAL_CLI` (`claude`, `codex`, `agy`), directory/repository runs now pass only the compact **Workspace File Tree** (`~1–2 KB`) instead of duplicating up to `120,000` chars of inline source files in the prompt (reserving full inline directory snapshots strictly for stateless `REST_API` / `OAUTH_BROWSER` providers).
+  - Removed per-file `InputStream` binary probing from `Files.walkFileTree` and `countApproxSourceFiles` in `WorkspacePathService`, making directory tree discovery metadata-only with zero file `open()`/`read()` calls.
+- **Adaptive CLI Timeouts, Activity Heartbeat & Ephemeral Execution:**
+  - Raised default `requestTimeoutSeconds` from `120s` to **`300s` (5 min)** (up to `1800s` in Settings) with automatic schema v6 migration for existing `120s` installs, and added a **`360s` (6 min) floor** for workspace CLI runs.
+  - Added an activity heartbeat window (`90s`) in `CliModelClient` that extends the deadline while stdout/stderr output is actively streaming, and salvages partial output if a hard ceiling is reached.
+  - Added `--no-session-persistence` and `--disable-slash-commands` to headless `claude -p` runs to skip session transcript disk writes and skill scanning.
+  - Added a 30-second TTL cache for `candidateBinDirectories()` and `resolveExecutable(...)` to eliminate repeated synchronous filesystem scans on the Swing EDT.
+- **Fail-Fast Audit Synthesis & UI Responsiveness:**
+  - `OrchestrationEngine.runDeepAnalysis` now aborts immediately if all 3 Round-1 audit lenses fail (instead of launching a 4th Synthesizer stage on empty input), instructs Round-1 Audit lenses to output concise patch snippets rather than full-file rewrites, and caps per-peer stage handoffs at `32 KB`.
+  - Pre-compiled all per-line regexes in `MarkdownHtmlRenderer`, added a live 1-second elapsed-time counter (`(...s elapsed)`) in the Tool Window status bar, and updated Quick preset buttons to replace unmodified built-in preset prompts when switching modes.
+
 ## [1.6.0] - 2026-11-30
 
 ### Added & Fixed

@@ -25,8 +25,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -43,6 +45,15 @@ public final class CliModelClient implements ModelClient {
     public static final String CLAUDE_READONLY_ALLOWED_TOOLS =
             "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
     public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
+    public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
+    private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 90;
+    private static final long PATH_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final String MISSING_EXE_SENTINEL = "__MISSING__";
+
+    private static volatile List<String> cachedBinDirectories = null;
+    private static volatile long cachedBinDirectoriesNanos = 0L;
+    private static final Map<String, String> RESOLVED_EXECUTABLE_CACHE = new ConcurrentHashMap<>();
+    private static volatile long resolvedExecutableCacheNanos = 0L;
 
     public enum AuthState {
         NOT_INSTALLED,
@@ -154,8 +165,9 @@ public final class CliModelClient implements ModelClient {
 
         StringBuilder stdout = new StringBuilder();
         StringBuilder stderr = new StringBuilder();
-        Thread outThread = startReaderThread(process.getInputStream(), stdout);
-        Thread errThread = startReaderThread(process.getErrorStream(), stderr);
+        AtomicLong lastActivityNanos = new AtomicLong(startNanos);
+        Thread outThread = startReaderThread(process.getInputStream(), stdout, lastActivityNanos);
+        Thread errThread = startReaderThread(process.getErrorStream(), stderr, lastActivityNanos);
 
         try {
             if (!promptInjectedViaArg) {
@@ -171,16 +183,39 @@ public final class CliModelClient implements ModelClient {
                 }
             }
 
-            long deadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(15, request.timeoutSeconds()));
+            int baseTimeoutSec = computeEffectiveCliTimeoutSeconds(
+                    request.timeoutSeconds(), !validAuthorizedDirs.isEmpty());
+            long baseDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(baseTimeoutSec);
+            long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 2L, 720L));
+            long heartbeatWindowNanos = TimeUnit.SECONDS.toNanos(ACTIVITY_HEARTBEAT_WINDOW_SECONDS);
+
             while (process.isAlive()) {
                 if (isCancelled != null && isCancelled.getAsBoolean()) {
                     process.destroyForcibly();
                     return ModelResponse.error(providerType, modelLabel, "Cancelled", elapsedMs(startNanos));
                 }
-                if (System.nanoTime() > deadlineNanos) {
+                long now = System.nanoTime();
+                boolean pastBaseDeadline = now > baseDeadlineNanos;
+                boolean recentlyActive = (now - lastActivityNanos.get()) <= heartbeatWindowNanos;
+                if ((pastBaseDeadline && !recentlyActive) || now > hardCeilingNanos) {
                     process.destroyForcibly();
+                    outThread.join(500);
+                    String partialOut = stripAnsiAndControl(stdout.toString()).trim();
+                    if (partialOut.length() > 160) {
+                        return ModelResponse.ok(
+                                providerType,
+                                modelLabel,
+                                partialOut + "\n\n> *[Note: CLI reached time limit after "
+                                        + (elapsedMs(startNanos) / 1000) + "s; showing partial output captured so far.]*",
+                                "",
+                                0,
+                                0,
+                                elapsedMs(startNanos)
+                        );
+                    }
+                    long waitedSec = Math.max(baseTimeoutSec, elapsedMs(startNanos) / 1000);
                     return ModelResponse.error(providerType, modelLabel,
-                            "CLI '" + executable + "' timed out after " + request.timeoutSeconds() + "s",
+                            "CLI '" + executable + "' timed out after " + waitedSec + "s",
                             elapsedMs(startNanos));
                 }
                 process.waitFor(120, TimeUnit.MILLISECONDS);
@@ -373,17 +408,46 @@ public final class CliModelClient implements ModelClient {
         return !type.getDefaultCliLogoutArgs().isBlank();
     }
 
+    public static int computeEffectiveCliTimeoutSeconds(int requestedTimeoutSeconds, boolean hasWorkspaceAccess) {
+        int base = Math.max(15, requestedTimeoutSeconds);
+        return hasWorkspaceAccess ? Math.max(base, MIN_WORKSPACE_CLI_TIMEOUT_SECONDS) : base;
+    }
+
+    public static void invalidatePathCache() {
+        cachedBinDirectories = null;
+        cachedBinDirectoriesNanos = 0L;
+        RESOLVED_EXECUTABLE_CACHE.clear();
+        resolvedExecutableCacheNanos = 0L;
+    }
+
     /**
      * Resolves an executable name (claude, codex, or agy) to an absolute path
      * across PATH and OS-specific macOS, Linux, and Windows install directories. Returns null if not found.
+     * Uses a lightweight 30s TTL cache to avoid repeated filesystem scans on the Swing EDT.
      */
     public static String resolveExecutable(String executable) {
-        return resolveExecutable(
-                executable,
+        if (executable == null || executable.isBlank()) {
+            return null;
+        }
+        String key = executable.trim();
+        long now = System.nanoTime();
+        if (now - resolvedExecutableCacheNanos > PATH_CACHE_TTL_NANOS) {
+            RESOLVED_EXECUTABLE_CACHE.clear();
+            resolvedExecutableCacheNanos = now;
+        } else {
+            String cached = RESOLVED_EXECUTABLE_CACHE.get(key);
+            if (cached != null) {
+                return MISSING_EXE_SENTINEL.equals(cached) ? null : cached;
+            }
+        }
+        String resolved = resolveExecutable(
+                key,
                 System.getProperty("os.name", ""),
                 candidateBinDirectories(),
                 System.getenv()
         );
+        RESOLVED_EXECUTABLE_CACHE.put(key, resolved == null ? MISSING_EXE_SENTINEL : resolved);
+        return resolved;
     }
 
     public static String resolveExecutable(
@@ -737,11 +801,17 @@ public final class CliModelClient implements ModelClient {
             if (insertPos < 0) {
                 insertPos = out.size();
             }
+            if ((out.contains("-p") || out.contains("--print")) && !out.contains("--no-session-persistence")) {
+                out.add(insertPos++, "--no-session-persistence");
+            }
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
                 out.add(insertPos++, "--model");
                 out.add(insertPos++, selectedModelId.trim());
             }
             if (!cleanDirs.isEmpty()) {
+                if (!out.contains("--disable-slash-commands")) {
+                    out.add(insertPos++, "--disable-slash-commands");
+                }
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
                 for (String dir : cleanDirs) {
                     if (!existingAddDirs.contains(dir)) {
@@ -1100,11 +1170,19 @@ public final class CliModelClient implements ModelClient {
     }
 
     public static List<String> candidateBinDirectories() {
-        return candidateBinDirectories(
+        List<String> cached = cachedBinDirectories;
+        long now = System.nanoTime();
+        if (cached != null && (now - cachedBinDirectoriesNanos) <= PATH_CACHE_TTL_NANOS) {
+            return cached;
+        }
+        List<String> fresh = List.copyOf(candidateBinDirectories(
                 System.getProperty("os.name", ""),
                 System.getProperty("user.home", ""),
                 System.getenv()
-        );
+        ));
+        cachedBinDirectories = fresh;
+        cachedBinDirectoriesNanos = now;
+        return fresh;
     }
 
     /**
@@ -1412,12 +1490,19 @@ public final class CliModelClient implements ModelClient {
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target) {
+        return startReaderThread(stream, target, null);
+    }
+
+    private static Thread startReaderThread(InputStream stream, StringBuilder target, AtomicLong lastActivityNanos) {
         Thread t = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 char[] buf = new char[4096];
                 int n;
                 while ((n = reader.read(buf)) != -1) {
                     target.append(buf, 0, n);
+                    if (lastActivityNanos != null && n > 0) {
+                        lastActivityNanos.set(System.nanoTime());
+                    }
                 }
             } catch (IOException ignored) {
             }

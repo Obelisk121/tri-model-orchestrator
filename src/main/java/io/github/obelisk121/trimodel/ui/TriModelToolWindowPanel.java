@@ -136,6 +136,7 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     private final JBLabel historyLabel = new JBLabel("Session: 0 turns");
 
     // Live state
+    private final Set<String> builtInPresetPrompts = new LinkedHashSet<>();
     private final Map<String, VirtualFile> attachedProjectFiles = new LinkedHashMap<>();
     private final Map<String, VirtualFile> attachedDirectories = new LinkedHashMap<>();
     private final Set<String> sessionApprovedDirs = new LinkedHashSet<>();
@@ -146,6 +147,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     private String lastFinalMarkdown = "";
     private volatile AtomicBoolean cancelFlag = new AtomicBoolean(false);
     private volatile boolean isRunning = false;
+    private volatile long runStartMillis = 0L;
+    private volatile String activeStageBanner = "";
+    private final javax.swing.Timer elapsedTimer;
     private boolean updatingControls = false;
 
     public TriModelToolWindowPanel(Project project) {
@@ -153,6 +157,12 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         this.project = project;
         this.projectService = TriModelProjectService.getInstance(project);
         this.projectService.attachPanel(this);
+        this.elapsedTimer = new javax.swing.Timer(1000, e -> {
+            if (isRunning && !activeStageBanner.isBlank()) {
+                long secs = Math.max(1L, (System.currentTimeMillis() - runStartMillis) / 1000L);
+                statusLabel.setText(activeStageBanner + " (" + secs + "s elapsed)");
+            }
+        });
 
         setBorder(JBUI.Borders.empty(6));
         loadSettingsIntoControls();
@@ -197,6 +207,7 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
 
     @Override
     public void dispose() {
+        elapsedTimer.stop();
         TriModelSettings.getInstance().removeChangeListener(this.settingsChangedListener);
         OAuthSessionStore.removeChangeListener(this.oauthSessionListener);
         cancelFlag.set(true);
@@ -433,11 +444,13 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     }
 
     private JButton createPresetButton(String label, OrchestrationMode mode, String template) {
+        builtInPresetPrompts.add(template.trim());
         JButton btn = new JButton(label);
         btn.putClientProperty("JButton.buttonType", "roundRect");
         btn.addActionListener(e -> {
             modeCombo.setSelectedItem(mode);
-            if (promptArea.getText().isBlank()) {
+            String current = promptArea.getText().trim();
+            if (current.isBlank() || builtInPresetPrompts.contains(current)) {
                 promptArea.setText(template);
             }
             promptArea.requestFocusInWindow();
@@ -731,6 +744,7 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
 
         // Reset live UI state
         isRunning = true;
+        runStartMillis = System.currentTimeMillis();
         cancelFlag = new AtomicBoolean(false);
         liveStages.clear();
         liveTimelineNotes.setLength(0);
@@ -749,7 +763,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         progressBar.setIndeterminate(true);
         progressBar.setVisible(true);
         metricsLabel.setText("");
-        statusLabel.setText("Starting " + selectedMode.getDisplayName() + " (" + clients.size() + " model(s) active)...");
+        activeStageBanner = "Starting " + selectedMode.getDisplayName() + " (" + clients.size() + " model(s) active)...";
+        statusLabel.setText(activeStageBanner);
+        elapsedTimer.restart();
 
         String skillList = activeSkills.enabledSkills().isEmpty()
                 ? "Standard"
@@ -778,7 +794,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
             @Override
             public void onStageStarted(String stageId, String stageName, ModelProviderType provider, String modelId) {
                 SwingUtilities.invokeLater(() -> {
-                    statusLabel.setText("Running: " + stageName + " [" + provider.getShortName() + " / " + modelId + "]...");
+                    long secs = Math.max(0L, (System.currentTimeMillis() - runStartMillis) / 1000L);
+                    activeStageBanner = "Running: " + stageName + " [" + provider.getShortName() + " / " + modelId + "]";
+                    statusLabel.setText(activeStageBanner + (secs > 0 ? " (" + secs + "s elapsed)" : "..."));
                     liveTimelineNotes.append("- Running **").append(stageName).append("** via **")
                             .append(provider.getFullName()).append("** (`").append(modelId).append("`)...\n");
                     renderLiveTimeline();
@@ -792,7 +810,8 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
                     String outcome = stageResult.isSuccess()
                             ? "Completed (" + stageResult.response().latencyMs() + "ms)"
                             : "FAILED (" + stageResult.response().errorMessage() + ")";
-                    statusLabel.setText(stageResult.stageName() + " [" + stageResult.provider().getShortName() + "]: " + outcome);
+                    activeStageBanner = stageResult.stageName() + " [" + stageResult.provider().getShortName() + "]: " + outcome;
+                    statusLabel.setText(activeStageBanner);
                     renderLiveTimeline();
                     renderProviderTab(stageResult.provider());
                 });
@@ -814,7 +833,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
             @Override
             public void onFailed(String errorMessage) {
                 SwingUtilities.invokeLater(() -> {
+                    elapsedTimer.stop();
                     isRunning = false;
+                    activeStageBanner = "";
                     runBtn.setEnabled(true);
                     stopBtn.setEnabled(false);
                     progressBar.setVisible(false);
@@ -840,21 +861,21 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
                 }
             }
 
+            // CLI agents (claude, codex, agy) inspect authorized directories directly via tools;
+            // only send the lightweight file tree to CLI agents, and reserve full inline file snapshots for REST API/OAuth models.
             boolean anyNonCliProvider = clients.values().stream().anyMatch(c -> !(c instanceof CliModelClient));
             int remainingFiles = WorkspacePathService.DEFAULT_MAX_SNAPSHOT_FILES;
             int remainingChars = WorkspacePathService.DEFAULT_MAX_SNAPSHOT_TOTAL_CHARS;
 
             for (String snapDir : snapshotDirPaths) {
-                if (cancelFlag.get() || remainingChars <= 0) break;
+                if (cancelFlag.get()) break;
                 Path dirNio = Path.of(snapDir);
                 if (!Files.isDirectory(dirNio)) continue;
-                boolean attachSourceFiles = anyNonCliProvider || allAttachments.isEmpty()
-                        || attachedDirectories.values().stream().anyMatch(vf ->
-                        vf != null && WorkspacePathService.canonicalizePath(vf.getPath()).equals(snapDir));
+                boolean attachSourceFiles = anyNonCliProvider && remainingFiles > 0 && remainingChars > 0;
                 WorkspacePathService.DirectorySnapshot snap = WorkspacePathService.collectDirectorySnapshot(
                         dirNio,
-                        attachSourceFiles ? Math.max(1, remainingFiles) : 1,
-                        attachSourceFiles ? remainingChars : 4_000
+                        attachSourceFiles ? remainingFiles : 0,
+                        attachSourceFiles ? remainingChars : 0
                 );
                 if (!snap.treeMarkdown().isBlank()) {
                     workspaceTrees.append(snap.treeMarkdown()).append("\n");
@@ -890,7 +911,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     }
 
     private void finishRun(String prompt, OrchestrationResult result) {
+        elapsedTimer.stop();
         isRunning = false;
+        activeStageBanner = "";
         runBtn.setEnabled(true);
         stopBtn.setEnabled(false);
         progressBar.setIndeterminate(false);

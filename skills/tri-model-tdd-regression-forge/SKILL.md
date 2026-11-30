@@ -11,7 +11,7 @@ compatibility: >-
   CI workflows using python3 stdlib test-quality verifier.
 metadata:
   author: Oto Abaiadze
-  version: "1.6.0"
+  version: "1.6.1"
   category: testing-and-tdd
 ---
 

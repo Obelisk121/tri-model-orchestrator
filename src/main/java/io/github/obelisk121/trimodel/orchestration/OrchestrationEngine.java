@@ -40,6 +40,7 @@ public final class OrchestrationEngine {
 
     private static final Pattern VERDICT_PATTERN = Pattern.compile("(?im)^\\s*VERDICT\\s*:\\s*(APPROVE|REVISE)\\b");
     private static final Pattern UNRESOLVED_DEFECT_PATTERN = Pattern.compile("\\[(CRITICAL|MAJOR|DISPUTED)\\]");
+    private static final int MAX_PEER_HANDOFF_CHARS = 32_000;
 
     public record RunOptions(
             OrchestrationMode mode,
@@ -661,6 +662,11 @@ public final class OrchestrationEngine {
 
         if (cancel.getAsBoolean()) return cancelledSummary(stages);
 
+        long successfulAudits = audits.stream().filter(StageResult::isSuccess).count();
+        if (successfulAudits == 0) {
+            return "All audit models failed or timed out. Check the Timeline tab for details.";
+        }
+
         ModelClient synth = resolveClient(options.roles().getSynthesizer(), "Audit Synthesizer", cb);
         StringBuilder synthPrompt = new StringBuilder();
         synthPrompt.append("## Analysis Request\n").append(rawPrompt).append("\n\n");
@@ -672,7 +678,7 @@ public final class OrchestrationEngine {
                 String auditorLabel = peerLabel(a.provider(), "Independent Auditor " + (char) ('A' + idx), skills);
                 synthPrompt.append("### ").append(a.stageName())
                         .append(" [").append(auditorLabel).append("]\n")
-                        .append(a.response().content()).append("\n\n");
+                        .append(compactPeerHandoff(a.response().content())).append("\n\n");
             }
         }
 
@@ -879,6 +885,14 @@ public final class OrchestrationEngine {
             found = m.group(1).toUpperCase();
         }
         return found;
+    }
+
+    private static String compactPeerHandoff(String text) {
+        if (text == null) return "";
+        if (text.length() <= MAX_PEER_HANDOFF_CHARS) {
+            return text;
+        }
+        return text.substring(0, MAX_PEER_HANDOFF_CHARS) + "\n...[truncated peer handoff for synthesis performance]...";
     }
 
     private static String fullContextBlock(RunOptions options) {
