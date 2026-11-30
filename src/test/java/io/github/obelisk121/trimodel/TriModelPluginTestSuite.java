@@ -5,6 +5,7 @@ import com.google.gson.JsonParser;
 import io.github.obelisk121.trimodel.auth.OAuthPkceService;
 import io.github.obelisk121.trimodel.auth.OAuthSessionStore;
 import io.github.obelisk121.trimodel.auth.OAuthToken;
+import io.github.obelisk121.trimodel.ide.WorkspacePathService;
 import io.github.obelisk121.trimodel.model.AgentSkillConfig;
 import io.github.obelisk121.trimodel.model.ChatMessage;
 import io.github.obelisk121.trimodel.model.ConnectionMode;
@@ -37,6 +38,7 @@ import io.github.obelisk121.trimodel.ui.MarkdownHtmlRenderer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +79,9 @@ public final class TriModelPluginTestSuite {
         runTest("Settings auto-migration from retired gemini CLI to Antigravity (agy)", TriModelPluginTestSuite::testSettingsMigration);
         runTest("Cross-platform PATH, executable & install-hint detection (Linux, Windows, macOS)", TriModelPluginTestSuite::testCrossPlatformPathAndExecutableDetection);
         runTest("EnvironmentAutoDetector (signed-in CLI, agy fallback, env base URLs & first-run preservation)", TriModelPluginTestSuite::testEnvironmentAutoDetector);
+        runTest("CLI workspace working directory & authorized path flags (claude, codex, agy)", TriModelPluginTestSuite::testCliWorkspaceDirectoryAndAuthorizedPathFlags);
+        runTest("WorkspacePathService (prompt path detection, secret/system guards, repo root & snapshots)", TriModelPluginTestSuite::testWorkspacePathDetectionSafetyAndSnapshots);
+        runTest("OrchestrationEngine workspace path propagation across Audit & Bug-Fix modes", TriModelPluginTestSuite::testOrchestrationEngineWorkspacePropagation);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -1156,6 +1161,191 @@ public final class TriModelPluginTestSuite {
         assertEquals("agy", gem.cliExecutable, "Gemini auto-fell back to working signed-in agy when gemini CLI was signed out");
         assertEquals(EnvironmentAutoDetector.AGY_DEFAULT_ARGS, gem.cliArgs, "Gemini auto-configured agy-safe args");
         assertEquals("gemini-4-neon-high", gem.modelId, "Gemini picked live agy Gemini model");
+    }
+
+    private static void testCliWorkspaceDirectoryAndAuthorizedPathFlags() throws Exception {
+        // 1. ModelRequest normalizes workingDirectory & authorizedDirectories cleanly
+        ModelRequest reqWithDirs = new ModelRequest("sys", "task", List.of(), 4096, 60,
+                "/opt/repo/waypost", List.of("/opt/repo/shared", "/opt/repo/waypost"));
+        assertEquals("/opt/repo/waypost", reqWithDirs.workingDirectory(), "Primary workingDirectory preserved");
+        assertEquals(List.of("/opt/repo/waypost", "/opt/repo/shared"), reqWithDirs.authorizedDirectories(),
+                "workingDirectory placed first & deduplicated");
+
+        ModelRequest reqFromListOnly = new ModelRequest("sys", "task", List.of(), 4096, 60,
+                "", List.of("/opt/repo/alpha"));
+        assertEquals("/opt/repo/alpha", reqFromListOnly.workingDirectory(),
+                "workingDirectory inferred from first authorized directory when blank");
+
+        // 2. Claude CLI arg normalization with authorized directories
+        List<String> claudeArgs = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CLAUDE, "claude", List.of("-p", "--output-format", "text"),
+                "claude-sonnet-5-5", List.of("/opt/repo/waypost", "/opt/repo/common"));
+        assertTrue(claudeArgs.contains("--add-dir"), "Claude injects --add-dir");
+        int firstAddDir = claudeArgs.indexOf("--add-dir");
+        assertEquals("/opt/repo/waypost", claudeArgs.get(firstAddDir + 1), "Claude first --add-dir matches primary");
+        assertTrue(claudeArgs.contains("--allowedTools"), "Claude injects read-only --allowedTools");
+        assertTrue(claudeArgs.contains("--disallowedTools"), "Claude injects write-blocking --disallowedTools");
+        int disIdx = claudeArgs.indexOf("--disallowedTools");
+        assertTrue(claudeArgs.get(disIdx + 1).contains("Edit"), "Claude blocks Edit tool during read-only orchestration");
+
+        // Guard positional {prompt} against variadic --add-dir / --allowedTools consumption
+        List<String> claudePositional = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CLAUDE, "claude", List.of("-p", "{prompt}"),
+                "", List.of("/opt/repo/waypost"));
+        int promptIdx = claudePositional.indexOf("{prompt}");
+        assertTrue(promptIdx > 0 && "--".equals(claudePositional.get(promptIdx - 1)),
+                "Claude inserts '--' before standalone positional {prompt} after variadic flags");
+
+        // 3. Codex CLI arg normalization (-C primary + --add-dir secondary before '-')
+        List<String> codexArgs = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CHATGPT, "codex",
+                List.of("exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-s", "read-only", "-"),
+                "gpt-6.2-sol", List.of("/opt/repo/waypost", "/opt/repo/common"));
+        int cdIdx = codexArgs.indexOf("-C");
+        assertTrue(cdIdx > 0, "Codex injects -C flag");
+        assertEquals("/opt/repo/waypost", codexArgs.get(cdIdx + 1), "Codex -C points to primary root");
+        int codexAddIdx = codexArgs.indexOf("--add-dir");
+        assertTrue(codexAddIdx > 0, "Codex injects --add-dir for secondary root");
+        assertEquals("/opt/repo/common", codexArgs.get(codexAddIdx + 1), "Codex secondary --add-dir value");
+        assertEquals("-", codexArgs.get(codexArgs.size() - 1), "Codex stdin '-' stays at final positional slot");
+
+        // 4. Google Antigravity (agy) CLI arg normalization (--add-dir before -p "{prompt}")
+        List<String> agyArgs = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.GEMINI, "agy",
+                List.of("--output-format", "text", "--disable-slash-commands", "-p", "{prompt}"),
+                "gemini-4-neon-high", List.of("/opt/repo/waypost"));
+        int agyAddIdx = agyArgs.indexOf("--add-dir");
+        int agyPromptFlagIdx = agyArgs.indexOf("-p");
+        assertTrue(agyAddIdx >= 0 && agyAddIdx < agyPromptFlagIdx, "agy places --add-dir before -p flag");
+        assertEquals("/opt/repo/waypost", agyArgs.get(agyAddIdx + 1), "agy --add-dir path");
+
+        // 5. ProcessBuilder working directory actually launches inside authorized directory (not user.home)
+        Path tempWorkspace = Files.createTempDirectory("trimodel-cli-workdir-");
+        try {
+            String realTemp = tempWorkspace.toRealPath().toString();
+            CliModelClient pwdClient = new CliModelClient(
+                    ModelProviderType.CLAUDE,
+                    "/usr/bin/python3",
+                    "-c \"import os, sys; _ = sys.stdin.read(); print(os.path.realpath(os.getcwd()))\"",
+                    "cli:python3"
+            );
+            ModelRequest wsReq = new ModelRequest("Sys", "Check cwd", List.of(), 512, 20,
+                    realTemp, List.of(realTemp));
+            ModelResponse wsRes = pwdClient.generate(wsReq, () -> false);
+            assertTrue(wsRes.success(), "CLI with workspace dir succeeded: " + wsRes.errorMessage());
+            assertEquals(realTemp, wsRes.content().trim(), "CLI subprocess executed inside authorized working directory");
+        } finally {
+            Files.deleteIfExists(tempWorkspace);
+        }
+    }
+
+    private static void testWorkspacePathDetectionSafetyAndSnapshots() throws Exception {
+        Path fakeHome = Files.createTempDirectory("trimodel-fake-home-");
+        Path repoRoot = Files.createDirectories(fakeHome.resolve("projects/waypost"));
+        Path srcDir = Files.createDirectories(repoRoot.resolve("src/waypost"));
+        Path sshDir = Files.createDirectories(fakeHome.resolve(".ssh"));
+        Files.writeString(repoRoot.resolve("pyproject.toml"), "[project]\nname = 'waypost'\n", StandardCharsets.UTF_8);
+        Path routerPy = Files.writeString(srcDir.resolve("router.py"), "def route(x: int) -> int:\n    return x + 1\n", StandardCharsets.UTF_8);
+        Files.writeString(repoRoot.resolve(".env"), "DATABASE_SECRET=do_not_leak_123456\n", StandardCharsets.UTF_8);
+        Files.writeString(repoRoot.resolve(".env.example"), "DATABASE_SECRET=changeme\n", StandardCharsets.UTF_8);
+        Files.writeString(sshDir.resolve("id_rsa"), "PRIVATE_KEY_MATERIAL", StandardCharsets.UTF_8);
+
+        try {
+            String homeStr = fakeHome.toRealPath().toString();
+            String repoReal = repoRoot.toRealPath().toString();
+            String routerReal = routerPy.toRealPath().toString();
+
+            // 1. Prompt detection: ~/projects/waypost, file:line suffix, URLs ignored, ~/.ssh blocked, home root blocked
+            String prompt = "Please audit ~/projects/waypost and fix bug in `" + routerReal + ":12`. "
+                    + "Ignore https://example.com/opt/repo/waypost and ~/.ssh/id_rsa and " + homeStr + ".";
+            List<WorkspacePathService.DetectedPathTarget> detected =
+                    WorkspacePathService.detectPromptPaths(prompt, homeStr);
+
+            assertEquals(2, detected.size(), "Should detect repo dir and router.py while rejecting URLs, ~/.ssh, and $HOME");
+            assertEquals(repoReal, detected.get(0).canonicalPath(), "Expanded ~/projects/waypost");
+            assertTrue(detected.get(0).isDirectory(), "waypost recognized as directory");
+            assertEquals(routerReal, detected.get(1).canonicalPath(), "Stripped :12 line suffix from router.py");
+            assertTrue(!detected.get(1).isDirectory(), "router.py recognized as file");
+            assertEquals(repoReal, detected.get(1).workspaceDirectory(),
+                    "Enclosing workspace root resolved via pyproject.toml marker");
+
+            // 2. System & secret path denylist checks
+            assertTrue(WorkspacePathService.isRestrictedSystemOrSecretPath(Path.of("/etc/passwd"), homeStr), "/etc blocked");
+            assertTrue(WorkspacePathService.isRestrictedSystemOrSecretPath(Path.of("/usr/bin/python3"), homeStr), "/usr/bin blocked");
+            assertTrue(WorkspacePathService.isRestrictedSystemOrSecretPath(sshDir, homeStr), "~/.ssh blocked");
+            assertTrue(!WorkspacePathService.isRestrictedSystemOrSecretPath(repoRoot, homeStr), "Project repo allowed");
+
+            // 3. Path-component-aware coverage check (no prefix-collision bug)
+            assertTrue(WorkspacePathService.isPathCoveredBy(routerReal, List.of(repoReal)), "Child file covered by repo root");
+            assertTrue(!WorkspacePathService.isPathCoveredBy(repoReal, List.of(fakeHome.resolve("projects/way").toString())),
+                    "Sibling prefix '/projects/way' must NOT falsely cover '/projects/waypost'");
+
+            // 4. Secret-safe directory snapshot excludes .env while keeping pyproject.toml, router.py & .env.example
+            WorkspacePathService.DirectorySnapshot snap =
+                    WorkspacePathService.collectDirectorySnapshot(repoRoot, 10, 50_000);
+            assertTrue(snap.treeMarkdown().contains("src/waypost/router.py"), "Snapshot tree includes router.py");
+            assertTrue(!snap.treeMarkdown().contains("\n.env\n"), "Snapshot tree excludes secret .env");
+            assertTrue(snap.attachments().stream().anyMatch(a -> "src/waypost/router.py".equals(a.relativePath())),
+                    "Snapshot attaches router.py");
+            assertTrue(snap.attachments().stream().noneMatch(a -> a.content().contains("do_not_leak_123456")),
+                    "Secret .env content never leaked into snapshot attachments");
+        } finally {
+            try (var walk = Files.walk(fakeHome)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testOrchestrationEngineWorkspacePropagation() {
+        List<ModelRequest> capturedAuditReqs = java.util.Collections.synchronizedList(new ArrayList<>());
+        Map<ModelProviderType, ModelClient> mocks = new EnumMap<>(ModelProviderType.class);
+        mocks.put(ModelProviderType.CLAUDE, stub(ModelProviderType.CLAUDE, req -> {
+            capturedAuditReqs.add(req);
+            return "[HIGH] Found issue in router.py\nVERDICT: APPROVE";
+        }));
+        mocks.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req -> {
+            capturedAuditReqs.add(req);
+            return "[MEDIUM] Missing timeout\nVERDICT: APPROVE";
+        }));
+        mocks.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req -> {
+            capturedAuditReqs.add(req);
+            return "[LOW] Refactor helper\nVERDICT: APPROVE";
+        }));
+
+        OrchestrationEngine engine = new OrchestrationEngine(mocks);
+        OrchestrationEngine.RunOptions auditOpts = new OrchestrationEngine.RunOptions(
+                OrchestrationMode.DEEP_ANALYSIS,
+                new RoleAssignment(),
+                List.of(),
+                List.of(),
+                2,
+                true,
+                4096,
+                30,
+                "",
+                AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE),
+                "/opt/repo/waypost",
+                List.of("/opt/repo/waypost", "/opt/repo/shared-lib"),
+                "### Workspace Tree (`waypost`)\n```\nsrc/waypost/router.py\n```"
+        );
+
+        OrchestrationResult auditRes = engine.execute(
+                "Audit /opt/repo/waypost", auditOpts, OrchestrationListener.NO_OP, () -> false);
+        assertEquals(4, auditRes.stages().size(), "3 audit lenses + 1 synthesizer executed");
+        assertEquals(4, capturedAuditReqs.size(), "All 4 stages received ModelRequest");
+        for (ModelRequest r : capturedAuditReqs) {
+            assertEquals("/opt/repo/waypost", r.workingDirectory(), "Every stage receives primary workingDirectory");
+            assertEquals(List.of("/opt/repo/waypost", "/opt/repo/shared-lib"), r.authorizedDirectories(),
+                    "Every stage receives full authorizedDirectories list");
+            assertTrue(r.userPrompt().contains("Authorized Workspace Paths")
+                            && r.userPrompt().contains("/opt/repo/waypost"),
+                    "Every stage prompt includes Authorized Workspace Paths header");
+        }
     }
 
     private static ModelClient stub(ModelProviderType type, java.util.function.Function<ModelRequest, String> fn) {

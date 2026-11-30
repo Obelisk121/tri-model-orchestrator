@@ -2,6 +2,7 @@ package io.github.obelisk121.trimodel.ide;
 
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowManager;
 import io.github.obelisk121.trimodel.model.ChatMessage;
@@ -79,6 +80,17 @@ public final class TriModelProjectService {
             boolean includeDiagnostics,
             boolean autoRun
     ) {
+        openWithPreset(mode, prompt, selectionOnly, includeDiagnostics, null, autoRun);
+    }
+
+    public void openWithPreset(
+            OrchestrationMode mode,
+            String prompt,
+            boolean selectionOnly,
+            boolean includeDiagnostics,
+            VirtualFile[] selectedFiles,
+            boolean autoRun
+    ) {
         ToolWindow toolWindow = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID);
         if (toolWindow == null) {
             return;
@@ -86,7 +98,7 @@ public final class TriModelProjectService {
         toolWindow.activate(() -> {
             TriModelToolWindowPanel panel = this.toolWindowPanel;
             if (panel != null) {
-                panel.applyQuickActionPreset(mode, prompt, selectionOnly, includeDiagnostics, autoRun);
+                panel.applyQuickActionPreset(mode, prompt, selectionOnly, includeDiagnostics, selectedFiles, autoRun);
             }
         });
     }

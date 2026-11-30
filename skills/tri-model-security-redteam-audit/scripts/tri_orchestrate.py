@@ -36,7 +36,20 @@ CODE_OUTPUT_PROTOCOL = """When writing or updating code, output complete, ready-
 ```language
 # complete file content here
 ```
+Do NOT modify, overwrite, or delete files on disk directly — inspect authorized directories read-only and emit proposed changes in Markdown.
 Avoid placeholder comments like '# ... rest of code ...' — always write complete, working code."""
+
+CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)"
+SNAPSHOT_SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", "node_modules",
+    ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", "build", "dist", "out", "target", "coverage", "vendor",
+}
+SNAPSHOT_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".tar",
+    ".gz", ".jar", ".whl", ".so", ".dylib", ".dll", ".exe", ".class", ".pyc",
+    ".wasm", ".sqlite", ".db",
+}
 
 
 @dataclass(frozen=True)
@@ -80,6 +93,8 @@ class ProviderHandle:
     model: str
     executable: str = ""
     api_key_env: str = ""
+    working_dir: str = ""
+    authorized_dirs: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -269,12 +284,27 @@ def invoke_provider(
 ) -> Tuple[bool, str, str]:
     if handle.transport == "cli":
         combined = f"System Instructions:\n{system_prompt.strip()}\n\nUser Task:\n{user_prompt.strip()}\n"
+        valid_dirs = [d for d in handle.authorized_dirs if d and os.path.isdir(d)]
+        run_cwd = (
+            handle.working_dir
+            if (handle.working_dir and os.path.isdir(handle.working_dir))
+            else (valid_dirs[0] if valid_dirs else None)
+        )
         cmd: List[str]
         stdin_bytes: Optional[bytes] = None
         if handle.provider == "claude":
-            cmd = [handle.executable, "-p"]
+            cmd = [handle.executable, "-p", "--output-format", "text"]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
+            for d in valid_dirs:
+                cmd.extend(["--add-dir", d])
+            if valid_dirs:
+                cmd.extend([
+                    "--allowedTools",
+                    CLAUDE_READONLY_TOOLS,
+                    "--disallowedTools",
+                    "Write,Edit,NotebookEdit",
+                ])
             stdin_bytes = combined.encode("utf-8")
         elif handle.provider == "chatgpt":
             cmd = [
@@ -289,17 +319,24 @@ def invoke_provider(
             ]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["-m", handle.model])
+            if valid_dirs:
+                cmd.extend(["-C", valid_dirs[0]])
+                for extra in valid_dirs[1:]:
+                    cmd.extend(["--add-dir", extra])
             cmd.append("-")
             stdin_bytes = combined.encode("utf-8")
         else:
             cmd = [handle.executable, "--output-format", "text", "--disable-slash-commands"]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
+            for d in valid_dirs:
+                cmd.extend(["--add-dir", d])
             cmd.extend(["-p", combined])
 
         try:
             proc = subprocess.run(
                 cmd,
+                cwd=run_cwd,
                 input=stdin_bytes,
                 capture_output=True,
                 timeout=max(15, timeout_s),
@@ -432,21 +469,101 @@ def run_stage(
     )
 
 
-def format_attachments(files: Sequence[str], cwd: Path) -> str:
-    if not files:
-        return ""
-    parts = ["## Attached Workspace Context\n"]
-    root = cwd.resolve()
+def _is_sensitive_secret_file(path: Path) -> bool:
+    name = path.name.lower()
+    if name in (".env.example", ".env.sample", ".env.template"):
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
+        return True
+    if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    return name in (".netrc", ".npmrc", ".pypirc") or "credentials.json" in name or "service-account" in name
+
+
+def _collect_safe_dir_files(directory: Path, max_files: int = 18, max_chars: int = 100_000) -> Tuple[List[str], List[Tuple[str, str]]]:
+    tree_entries: List[str] = []
+    collected: List[Tuple[str, str]] = []
+    used_chars = 0
+    root = directory.resolve()
+    for cur_root, dirs, filenames in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SNAPSHOT_SKIP_DIRS and not (d.startswith(".") and d != ".github"))
+        cur_p = Path(cur_root)
+        for fname in sorted(filenames):
+            fpath = cur_p / fname
+            if fpath.is_symlink() or _is_sensitive_secret_file(fpath):
+                continue
+            if fpath.suffix.lower() in SNAPSHOT_BINARY_EXTS:
+                continue
+            rel = fpath.relative_to(root).as_posix()
+            if len(tree_entries) < 150:
+                tree_entries.append(rel)
+            if len(collected) >= max_files or used_chars >= max_chars:
+                continue
+            try:
+                if fpath.stat().st_size > 500_000:
+                    continue
+                raw_bytes = fpath.read_bytes()
+                if b"\x00" in raw_bytes[:2048]:
+                    continue
+                text = raw_bytes.decode("utf-8", errors="replace")[:30_000]
+                collected.append((rel, text))
+                used_chars += len(text)
+            except OSError:
+                continue
+    return tree_entries, collected
+
+
+def format_attachments(
+    files: Sequence[str],
+    primary_root: Path,
+    authorized_roots: Sequence[Path],
+    include_dir_snapshot: bool = False,
+) -> str:
+    root = primary_root.resolve()
+    allowed = [r.resolve() for r in authorized_roots] if authorized_roots else [root]
+    if root not in allowed:
+        allowed.insert(0, root)
+
+    sections: List[str] = [
+        "## Authorized Workspace Paths\n"
+        f"- **Primary Target Root:** `{root}`\n"
+        f"- **Authorized Directories (Read-Only):** {', '.join(f'`{r}`' for r in allowed)}\n"
+        f"- **Output Rule:** Emit any proposed file edits using `### FILE: relative/path` relative to `{root}`."
+    ]
+
+    attached_blocks: List[str] = []
     for raw_path in files:
-        target = (root / raw_path).resolve()
-        if not str(target).startswith(str(root)):
-            raise ValueError(f"Refusing path outside workspace root: {raw_path}")
+        cand = Path(raw_path).expanduser()
+        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+        if not any(target == ar or ar in target.parents for ar in allowed):
+            raise ValueError(f"Refusing path outside authorized workspace roots: {raw_path}")
+        if target.is_dir():
+            tree_list, dir_files = _collect_safe_dir_files(target)
+            if tree_list:
+                attached_blocks.append(f"### Directory Tree (`{target.name}`)\n```\n" + "\n".join(tree_list) + "\n```\n")
+            for rel, text in dir_files:
+                attached_blocks.append(f"### File: `{rel}`\n```\n{text}\n```\n")
+            continue
         if not target.is_file():
             raise FileNotFoundError(f"Attached file not found: {raw_path}")
-        rel = target.relative_to(root).as_posix()
+        if _is_sensitive_secret_file(target):
+            raise ValueError(f"Refusing sensitive credential file: {raw_path}")
+        rel_label = target.relative_to(root).as_posix() if (target == root or root in target.parents) else target.name
         text = target.read_text(encoding="utf-8", errors="replace")
-        parts.append(f"### File: `{rel}`\n```\n{text}\n```\n")
-    return "\n".join(parts)
+        attached_blocks.append(f"### File: `{rel_label}`\n```\n{text}\n```\n")
+
+    if not attached_blocks and include_dir_snapshot and root.is_dir():
+        tree_list, dir_files = _collect_safe_dir_files(root)
+        if tree_list:
+            attached_blocks.append(f"### Workspace Tree (`{root.name}`)\n```\n" + "\n".join(tree_list) + "\n```\n")
+        for rel, text in dir_files:
+            attached_blocks.append(f"### File: `{rel}`\n```\n{text}\n```\n")
+
+    if attached_blocks:
+        sections.append("## Attached Workspace Context\n\n" + "\n".join(attached_blocks))
+    return "\n\n".join(sections)
 
 
 def pick_role(providers: Dict[str, ProviderHandle], preferred: str) -> ProviderHandle:
@@ -882,7 +999,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--prompt", "-p", default="", help="Developer task or audit prompt.")
     p.add_argument("--prompt-file", default="", help="Read task prompt from a file.")
-    p.add_argument("--file", "-f", action="append", default=[], help="Workspace file(s) to attach as context.")
+    p.add_argument(
+        "--workspace",
+        "-C",
+        default="",
+        help="Primary workspace directory to authorize and analyze (defaults to current working directory).",
+    )
+    p.add_argument(
+        "--add-dir",
+        action="append",
+        default=[],
+        help="Additional directory path(s) to authorize for read-only model inspection (repeatable).",
+    )
+    p.add_argument("--file", "-f", action="append", default=[], help="Workspace file(s) or folder(s) to attach as context.")
     p.add_argument("--architect", default="gemini", choices=("claude", "chatgpt", "gemini"))
     p.add_argument("--coder", default="claude", choices=("claude", "chatgpt", "gemini"))
     p.add_argument("--reviewer", default="chatgpt", choices=("claude", "chatgpt", "gemini"))
@@ -936,7 +1065,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     try:
-        context_block = format_attachments(args.file, Path.cwd())
+        primary_root = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+        if not primary_root.is_dir():
+            raise FileNotFoundError(f"Workspace directory not found: {primary_root}")
+        authorized_roots: List[Path] = [primary_root]
+        for raw_dir in args.add_dir:
+            resolved_dir = Path(raw_dir).expanduser().resolve()
+            if not resolved_dir.is_dir():
+                raise FileNotFoundError(f"Authorized directory not found: {raw_dir}")
+            if resolved_dir not in authorized_roots:
+                authorized_roots.append(resolved_dir)
+
+        auth_tuple = tuple(str(r) for r in authorized_roots)
+        for h in providers.values():
+            h.working_dir = str(primary_root)
+            h.authorized_dirs = auth_tuple
+
+        any_api_provider = any(h.transport == "api" for h in providers.values())
+        include_snapshot = (not args.file) and (any_api_provider or bool(args.workspace) or bool(args.add_dir))
+        context_block = format_attachments(args.file, primary_root, authorized_roots, include_snapshot)
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

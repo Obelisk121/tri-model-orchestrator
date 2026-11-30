@@ -98,6 +98,7 @@
     <actions>
         <group id="TriModel.MainGroup" text="Tri-Model AI" description="Orchestrate Claude, ChatGPT, and Gemini" popup="true" icon="/icons/triModel.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             <add-to-group group-id="ToolsMenu" anchor="last"/>
 
             <action id="TriModel.OrchestrateSelection"

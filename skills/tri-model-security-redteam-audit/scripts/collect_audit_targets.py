@@ -134,12 +134,13 @@ def format_markdown(files_scanned: int, hits: Sequence[Dict[str, object]]) -> st
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Collect and map security-sensitive sinks for forensic code audit.")
     parser.add_argument("paths", nargs="*", help="Files or directories to scan (relative to workspace root).")
+    parser.add_argument("--workspace", "-C", default="", help="Workspace root directory to scan (defaults to cwd).")
     parser.add_argument("--git-changed", action="store_true", help="Scan modified/untracked files from git status.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--output", "-o", default="", help="Write output to file.")
     args = parser.parse_args(argv)
 
-    root = Path.cwd().resolve()
+    root = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
     files = list_git_changed(root) if args.git_changed else collect_files(args.paths or ["."], root)
     unique_files = list(dict.fromkeys(files))
 

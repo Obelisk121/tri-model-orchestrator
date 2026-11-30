@@ -1,16 +1,21 @@
 package io.github.obelisk121.trimodel.model;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
- * Provider-agnostic model generation request.
+ * Provider-agnostic model generation request, including optional user-authorized workspace paths
+ * so local CLI agents can inspect approved directories safely.
  */
 public record ModelRequest(
         String systemPrompt,
         String userPrompt,
         List<ChatMessage> history,
         int maxOutputTokens,
-        int timeoutSeconds
+        int timeoutSeconds,
+        String workingDirectory,
+        List<String> authorizedDirectories
 ) {
     public ModelRequest {
         systemPrompt = systemPrompt == null ? "" : systemPrompt;
@@ -18,9 +23,48 @@ public record ModelRequest(
         history = history == null ? List.of() : List.copyOf(history);
         maxOutputTokens = maxOutputTokens <= 0 ? 8192 : maxOutputTokens;
         timeoutSeconds = timeoutSeconds <= 0 ? 120 : timeoutSeconds;
+        workingDirectory = workingDirectory == null ? "" : workingDirectory.trim();
+
+        Set<String> normalizedDirs = new LinkedHashSet<>();
+        if (!workingDirectory.isBlank()) {
+            normalizedDirs.add(workingDirectory);
+        }
+        if (authorizedDirectories != null) {
+            for (String dir : authorizedDirectories) {
+                if (dir != null && !dir.isBlank()) {
+                    normalizedDirs.add(dir.trim());
+                }
+            }
+        }
+        if (workingDirectory.isBlank() && !normalizedDirs.isEmpty()) {
+            workingDirectory = normalizedDirs.iterator().next();
+        }
+        authorizedDirectories = List.copyOf(normalizedDirs);
+    }
+
+    public ModelRequest(
+            String systemPrompt,
+            String userPrompt,
+            List<ChatMessage> history,
+            int maxOutputTokens,
+            int timeoutSeconds
+    ) {
+        this(systemPrompt, userPrompt, history, maxOutputTokens, timeoutSeconds, "", List.of());
     }
 
     public static ModelRequest simple(String systemPrompt, String userPrompt) {
-        return new ModelRequest(systemPrompt, userPrompt, List.of(), 8192, 120);
+        return new ModelRequest(systemPrompt, userPrompt, List.of(), 8192, 120, "", List.of());
+    }
+
+    public ModelRequest withWorkspace(String workingDir, List<String> authorizedDirs) {
+        return new ModelRequest(
+                systemPrompt,
+                userPrompt,
+                history,
+                maxOutputTokens,
+                timeoutSeconds,
+                workingDir,
+                authorizedDirs
+        );
     }
 }

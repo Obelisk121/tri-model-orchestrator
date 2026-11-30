@@ -95,14 +95,16 @@ for folder in skill_folders:
                     continue
                 assert not UNSAFE_EXEC_RE.search(line), f"Unsafe shell execution in {f}:{idx}"
 
-    # Package clean standalone ZIP for Agensi.io upload
+    # Package clean standalone ZIP for Agensi.io upload (SKILL.md at archive root)
     zip_path = out_dir / f"{name}.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(folder.rglob("*")):
             if f.is_dir() or "__pycache__" in f.parts or f.name.endswith((".pyc", ".DS_Store")):
                 continue
-            arcname = f"{name}/{f.relative_to(folder).as_posix()}"
+            arcname = f.relative_to(folder).as_posix()
             zf.write(f, arcname)
+    with zipfile.ZipFile(zip_path, "r") as zf_check:
+        assert "SKILL.md" in zf_check.namelist(), f"SKILL.md must be at ZIP root in {zip_path}"
 
     manifest.append((name, file_count, zip_path.stat().st_size))
 
