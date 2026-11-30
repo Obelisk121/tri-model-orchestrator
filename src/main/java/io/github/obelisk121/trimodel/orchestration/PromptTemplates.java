@@ -94,6 +94,32 @@ public final class PromptTemplates {
                     """).append("\n");
         }
 
+        if (skills.surgicalMinimalDiff) {
+            sb.append("""
+                    [SKILL: SURGICAL BLAST-RADIUS & COMPATIBILITY DISCIPLINE]
+                    - Keep changes minimal, targeted, and cohesive — touch only symbols and files required to solve the task cleanly.
+                    - Preserve backward-compatible public signatures, return contracts, configuration defaults, and surrounding code conventions unless breaking changes were explicitly requested.
+                    - Do NOT introduce unrequested third-party dependencies, cosmetic reformatting of untouched code, or speculative abstractions.
+                    """).append("\n");
+        }
+
+        if (skills.securityThreatGuard) {
+            sb.append("""
+                    [SKILL: SECURITY & SECRET-BOUNDARY HARDENING]
+                    - Audit every untrusted input, file/path operation, command invocation, SQL/template/HTML sink, deserialization path, and HTTP/OAuth call.
+                    - Enforce path-traversal guards, parameterized queries/argument arrays (never shell string interpolation), explicit timeouts, and strict auth/CSRF validation.
+                    - Never hardcode, log, or echo API keys, tokens, credentials, or sensitive user payloads.
+                    """).append("\n");
+        }
+
+        if (skills.regressionTestProof) {
+            sb.append("""
+                    [SKILL: EXECUTABLE REGRESSION & BOUNDARY TEST PROOF]
+                    - Accompany behavioral changes or bug fixes with concrete, deterministic regression tests (not tautological mock-only checks or placeholder assertions).
+                    - Cover at least: (1) nominal contract behavior, (2) boundary/empty/null inputs, and (3) the exact failure or adversarial regression scenario.
+                    """).append("\n");
+        }
+
         return sb.toString().trim();
     }
 

@@ -1,0 +1,977 @@
+#!/usr/bin/env python3
+"""Portable zero-dependency multi-model orchestrator for Claude, ChatGPT, and Gemini.
+
+Executes Pipeline, Iterative Dual-Review Loop, Parallel Council, Deep Audit, and
+Side-by-Side Compare workflows across signed-in local CLIs (`claude`, `codex`, `agy`)
+or official HTTPS REST APIs (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+VERDICT_RE = re.compile(r"(?im)^\s*VERDICT\s*:\s*(APPROVE|REVISE)\b")
+UNRESOLVED_DEFECT_RE = re.compile(r"\[(CRITICAL|MAJOR|DISPUTED)\]")
+ANSI_RE = re.compile(r"\x1b\[[;?\d]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+FILE_BLOCK_RE = re.compile(
+    r"###\s+FILE:\s*([^\r\n`]+?)\s*\r?\n```[a-zA-Z0-9_+-]*\r?\n(.*?)```",
+    re.DOTALL,
+)
+
+CODE_OUTPUT_PROTOCOL = """When writing or updating code, output complete, ready-to-apply files using this exact Markdown format:
+### FILE: relative/path/to/file.ext
+```language
+# complete file content here
+```
+Avoid placeholder comments like '# ... rest of code ...' — always write complete, working code."""
+
+
+@dataclass(frozen=True)
+class SkillPreset:
+    name: str
+    no_blind_agreement: bool = True
+    topic_by_topic_audit: bool = True
+    detail_precision: bool = True
+    blind_labels: bool = True
+    devils_advocate: bool = False
+    surgical_minimal_diff: bool = False
+    security_threat_guard: bool = False
+    regression_test_proof: bool = False
+
+
+PRESETS: Dict[str, SkillPreset] = {
+    "independent": SkillPreset("independent"),
+    "adversarial": SkillPreset("adversarial", devils_advocate=True),
+    "hardened": SkillPreset(
+        "hardened",
+        devils_advocate=True,
+        surgical_minimal_diff=True,
+        security_threat_guard=True,
+        regression_test_proof=True,
+    ),
+    "balanced": SkillPreset(
+        "balanced",
+        no_blind_agreement=False,
+        topic_by_topic_audit=False,
+        detail_precision=True,
+        blind_labels=False,
+    ),
+}
+
+
+@dataclass
+class ProviderHandle:
+    provider: str  # claude | chatgpt | gemini
+    display_name: str
+    transport: str  # cli | api
+    model: str
+    executable: str = ""
+    api_key_env: str = ""
+
+
+@dataclass
+class StageOutput:
+    stage_id: str
+    stage_name: str
+    provider: str
+    model: str
+    success: bool
+    content: str
+    latency_ms: int
+    verdict: str = ""
+    error: str = ""
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text or "")
+
+
+def candidate_search_dirs() -> List[str]:
+    home = Path.home()
+    dirs = [
+        p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()
+    ]
+    extras = [
+        str(home / ".local" / "bin"),
+        str(home / ".npm-global" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+    ]
+    for extra in extras:
+        if extra not in dirs and os.path.isdir(extra):
+            dirs.append(extra)
+    return dirs
+
+
+def find_cli(binary: str) -> Optional[str]:
+    path_str = os.pathsep.join(candidate_search_dirs())
+    return shutil.which(binary, path=path_str)
+
+
+def detect_providers(preferred_models: Dict[str, str]) -> Dict[str, ProviderHandle]:
+    found: Dict[str, ProviderHandle] = {}
+
+    # 1. Claude (CLI `claude` or ANTHROPIC_API_KEY)
+    claude_model = preferred_models.get("claude", "").strip()
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        found["claude"] = ProviderHandle(
+            provider="claude",
+            display_name="Anthropic Claude",
+            transport="api",
+            model=claude_model or os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6"),
+            api_key_env="ANTHROPIC_API_KEY",
+        )
+    else:
+        claude_bin = find_cli("claude")
+        if claude_bin:
+            found["claude"] = ProviderHandle(
+                provider="claude",
+                display_name="Anthropic Claude",
+                transport="cli",
+                model=claude_model or "cli:claude",
+                executable=claude_bin,
+            )
+
+    # 2. ChatGPT / OpenAI (CLI `codex` or OPENAI_API_KEY)
+    gpt_model = preferred_models.get("chatgpt", "").strip()
+    if os.environ.get("OPENAI_API_KEY", "").strip():
+        found["chatgpt"] = ProviderHandle(
+            provider="chatgpt",
+            display_name="OpenAI ChatGPT",
+            transport="api",
+            model=gpt_model or os.environ.get("OPENAI_MODEL", "gpt-5"),
+            api_key_env="OPENAI_API_KEY",
+        )
+    else:
+        codex_bin = find_cli("codex")
+        if codex_bin:
+            found["chatgpt"] = ProviderHandle(
+                provider="chatgpt",
+                display_name="OpenAI ChatGPT",
+                transport="cli",
+                model=gpt_model or "cli:codex",
+                executable=codex_bin,
+            )
+
+    # 3. Google Gemini (GEMINI_API_KEY / GOOGLE_API_KEY or Antigravity `agy` CLI)
+    gem_model = preferred_models.get("gemini", "").strip()
+    gem_env = "GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY", "").strip() else (
+        "GOOGLE_API_KEY" if os.environ.get("GOOGLE_API_KEY", "").strip() else ""
+    )
+    if gem_env:
+        found["gemini"] = ProviderHandle(
+            provider="gemini",
+            display_name="Google Gemini",
+            transport="api",
+            model=gem_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-pro"),
+            api_key_env=gem_env,
+        )
+    else:
+        agy_bin = find_cli("agy")
+        if agy_bin:
+            found["gemini"] = ProviderHandle(
+                provider="gemini",
+                display_name="Google Gemini",
+                transport="cli",
+                model=gem_model or "cli:agy",
+                executable=agy_bin,
+            )
+
+    return found
+
+
+def build_skill_directives(preset: SkillPreset, has_peer_input: bool) -> str:
+    blocks: List[str] = []
+    if has_peer_input and preset.no_blind_agreement:
+        blocks.append(
+            "[SKILL: INDEPENDENT JUDGMENT & ANTI-SYCOPHANCY]\n"
+            "- Do NOT blindly agree with, praise, or defer to any other agent's plan, code, or critique.\n"
+            "- Never use rubber-stamp filler ('Great plan', 'Looks solid', 'I agree') without independent proof.\n"
+            "- Treat every claim, architectural decision, code block, and critique from a peer agent as an UNVERIFIED HYPOTHESIS.\n"
+            "- Conversely, do NOT blindly obey an invalid critique — mark false positives [REJECTED] with concrete technical proof."
+        )
+    if has_peer_input and preset.topic_by_topic_audit:
+        blocks.append(
+            "[SKILL: TOPIC-BY-TOPIC PEER ANALYSIS]\n"
+            "- Decompose EVERY distinct topic, decision, assumption, and finding raised by prior agent(s) into a Markdown table:\n"
+            "  | Topic / Peer Claim | Status | Independent Technical Analysis & Evidence |\n"
+            "  | :--- | :--- | :--- |\n"
+            "- Rate every row with exactly one tag: [VERIFIED], [DISPUTED], [MISSING], or [UNPROVEN]."
+        )
+    if preset.detail_precision:
+        blocks.append(
+            "[SKILL: HIGH-PRECISION DETAIL & EVIDENCE DISCIPLINE]\n"
+            "- Eliminate vague advice ('handle errors properly', 'optimize performance').\n"
+            "- Name exact files, symbols, parameter/return types, exception classes, boundary inputs "
+            "(null/None, empty collections, 0/negative values, encoding, timeouts, races, cleanup), and complexity."
+        )
+    if preset.devils_advocate:
+        blocks.append(
+            "[SKILL: DEVIL'S ADVOCATE STRESS-TESTING]\n"
+            "- Actively try to falsify and break the design/code before accepting it.\n"
+            "- Construct at least 2 concrete adversarial inputs, boundary sequences, or race/failure scenarios and trace execution step-by-step."
+        )
+    if preset.surgical_minimal_diff:
+        blocks.append(
+            "[SKILL: SURGICAL BLAST-RADIUS & COMPATIBILITY DISCIPLINE]\n"
+            "- Keep changes minimal and targeted; preserve existing public signatures, configuration defaults, and untouched formatting.\n"
+            "- Do NOT add unrequested dependencies or speculative abstractions."
+        )
+    if preset.security_threat_guard:
+        blocks.append(
+            "[SKILL: SECURITY & SECRET-BOUNDARY HARDENING]\n"
+            "- Audit untrusted inputs, path-traversal vectors, injection sinks, deserialization, auth/CSRF checks, and timeouts.\n"
+            "- Never hardcode, echo, or log API keys, tokens, or credentials."
+        )
+    if preset.regression_test_proof:
+        blocks.append(
+            "[SKILL: EXECUTABLE REGRESSION & BOUNDARY TEST PROOF]\n"
+            "- Accompany code changes with deterministic regression tests covering nominal behavior, boundary/null inputs, and failure scenarios."
+        )
+    return "\n\n".join(blocks)
+
+
+def post_https_json(url: str, headers: Dict[str, str], payload: dict, timeout_s: int) -> Tuple[int, str]:
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS endpoint: {url}")
+    body_bytes = json.dumps(payload).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    req_headers.update(headers)
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return exc.code, err_body
+
+
+def invoke_provider(
+    handle: ProviderHandle,
+    system_prompt: str,
+    user_prompt: str,
+    timeout_s: int,
+    max_tokens: int,
+) -> Tuple[bool, str, str]:
+    if handle.transport == "cli":
+        combined = f"System Instructions:\n{system_prompt.strip()}\n\nUser Task:\n{user_prompt.strip()}\n"
+        cmd: List[str]
+        stdin_bytes: Optional[bytes] = None
+        if handle.provider == "claude":
+            cmd = [handle.executable, "-p"]
+            if not handle.model.startswith("cli:"):
+                cmd.extend(["--model", handle.model])
+            stdin_bytes = combined.encode("utf-8")
+        elif handle.provider == "chatgpt":
+            cmd = [
+                handle.executable,
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--color",
+                "never",
+                "-s",
+                "read-only",
+            ]
+            if not handle.model.startswith("cli:"):
+                cmd.extend(["-m", handle.model])
+            cmd.append("-")
+            stdin_bytes = combined.encode("utf-8")
+        else:
+            cmd = [handle.executable, "--output-format", "text", "--disable-slash-commands"]
+            if not handle.model.startswith("cli:"):
+                cmd.extend(["--model", handle.model])
+            cmd.extend(["-p", combined])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                capture_output=True,
+                timeout=max(15, timeout_s),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "", f"CLI '{handle.provider}' timed out after {timeout_s}s"
+        except OSError as exc:
+            return False, "", f"Failed to execute CLI '{handle.executable}': {exc}"
+
+        out = strip_ansi(proc.stdout.decode("utf-8", errors="replace")).strip()
+        err = strip_ansi(proc.stderr.decode("utf-8", errors="replace")).strip()
+        if proc.returncode != 0:
+            return False, "", f"CLI exited with code {proc.returncode}: {(err or out)[:400]}"
+        if not out:
+            return False, "", f"CLI produced empty output. {err[:300]}"
+        return True, out, ""
+
+    # Official HTTPS REST APIs
+    api_key = os.environ.get(handle.api_key_env, "").strip()
+    if not api_key:
+        return False, "", f"Missing environment variable {handle.api_key_env}"
+
+    try:
+        if handle.provider == "claude":
+            status, raw = post_https_json(
+                "https://api.anthropic.com/v1/messages",
+                {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                {
+                    "model": handle.model,
+                    "max_tokens": max_tokens,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": user_prompt}],
+                },
+                timeout_s,
+            )
+            if status >= 400:
+                return False, "", f"Anthropic HTTP {status}: {raw[:400]}"
+            obj = json.loads(raw)
+            texts = [b.get("text", "") for b in obj.get("content", []) if b.get("type") == "text"]
+            return True, "\n".join(t for t in texts if t).strip(), ""
+
+        if handle.provider == "chatgpt":
+            status, raw = post_https_json(
+                "https://api.openai.com/v1/responses",
+                {"Authorization": f"Bearer {api_key}"},
+                {
+                    "model": handle.model,
+                    "instructions": system_prompt,
+                    "input": user_prompt,
+                    "max_output_tokens": max_tokens,
+                },
+                timeout_s,
+            )
+            if status >= 400:
+                return False, "", f"OpenAI HTTP {status}: {raw[:400]}"
+            obj = json.loads(raw)
+            texts: List[str] = []
+            for item in obj.get("output", []):
+                if item.get("type") == "message":
+                    for part in item.get("content", []):
+                        if part.get("type") in ("output_text", "text"):
+                            texts.append(part.get("text", ""))
+            if not texts and isinstance(obj.get("output_text"), str):
+                texts.append(obj["output_text"])
+            return True, "\n".join(t for t in texts if t).strip(), ""
+
+        # Google Gemini generateContent endpoint
+        model_id = handle.model.removeprefix("models/")
+        status, raw = post_https_json(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
+            {"x-goog-api-key": api_key},
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"maxOutputTokens": max_tokens},
+            },
+            timeout_s,
+        )
+        if status >= 400:
+            return False, "", f"Gemini HTTP {status}: {raw[:400]}"
+        obj = json.loads(raw)
+        texts = []
+        for cand in obj.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if "text" in part:
+                    texts.append(part["text"])
+        return True, "\n".join(t for t in texts if t).strip(), ""
+    except Exception as exc:  # noqa: BLE001
+        return False, "", f"API request failed ({handle.provider}): {exc}"
+
+
+def parse_verdict(text: str) -> str:
+    matches = VERDICT_RE.findall(text or "")
+    return matches[-1].upper() if matches else ""
+
+
+def has_unresolved_defects(text: str) -> bool:
+    return bool(UNRESOLVED_DEFECT_RE.search(text or ""))
+
+
+def run_stage(
+    stage_id: str,
+    stage_name: str,
+    handle: ProviderHandle,
+    base_system: str,
+    preset: SkillPreset,
+    has_peer_input: bool,
+    user_prompt: str,
+    timeout_s: int,
+    max_tokens: int,
+) -> StageOutput:
+    directives = build_skill_directives(preset, has_peer_input)
+    full_system = f"{base_system.strip()}\n\n{directives}".strip() if directives else base_system.strip()
+    print(f"[stage] {stage_name} -> {handle.display_name} ({handle.model})", file=sys.stderr)
+    t0 = time.monotonic()
+    ok, content, err = invoke_provider(handle, full_system, user_prompt, timeout_s, max_tokens)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    verdict = parse_verdict(content) if ok else ""
+    return StageOutput(
+        stage_id=stage_id,
+        stage_name=stage_name,
+        provider=handle.provider,
+        model=handle.model,
+        success=ok,
+        content=content,
+        latency_ms=elapsed_ms,
+        verdict=verdict,
+        error=err,
+    )
+
+
+def format_attachments(files: Sequence[str], cwd: Path) -> str:
+    if not files:
+        return ""
+    parts = ["## Attached Workspace Context\n"]
+    root = cwd.resolve()
+    for raw_path in files:
+        target = (root / raw_path).resolve()
+        if not str(target).startswith(str(root)):
+            raise ValueError(f"Refusing path outside workspace root: {raw_path}")
+        if not target.is_file():
+            raise FileNotFoundError(f"Attached file not found: {raw_path}")
+        rel = target.relative_to(root).as_posix()
+        text = target.read_text(encoding="utf-8", errors="replace")
+        parts.append(f"### File: `{rel}`\n```\n{text}\n```\n")
+    return "\n".join(parts)
+
+
+def pick_role(providers: Dict[str, ProviderHandle], preferred: str) -> ProviderHandle:
+    if preferred in providers:
+        return providers[preferred]
+    return next(iter(providers.values()))
+
+
+def peer_label(provider_key: str, blind_alias: str, preset: SkillPreset, providers: Dict[str, ProviderHandle]) -> str:
+    if preset.blind_labels:
+        return blind_alias
+    return providers[provider_key].display_name if provider_key in providers else provider_key
+
+
+def execute_workflow(
+    mode: str,
+    task_prompt: str,
+    context_block: str,
+    providers: Dict[str, ProviderHandle],
+    roles: Dict[str, str],
+    preset: SkillPreset,
+    max_rounds: int,
+    timeout_s: int,
+    max_tokens: int,
+) -> Tuple[str, List[StageOutput]]:
+    stages: List[StageOutput] = []
+    base_prompt = f"{context_block}\n\n## Developer Task\n{task_prompt}".strip() if context_block else task_prompt
+
+    if mode == "pipeline":
+        arch = pick_role(providers, roles["architect"])
+        coder = pick_role(providers, roles["coder"])
+        reviewer = pick_role(providers, roles["reviewer"])
+        finalizer = pick_role(providers, roles["chair"])
+
+        s1 = run_stage(
+            "pipeline-1-architect",
+            "1. Architecture & Blueprint",
+            arch,
+            "You are the Principal Software Architect. Produce a numbered engineering blueprint covering "
+            "(1) Exact Goals & Constraints, (2) Files & Signatures, (3) Edge Cases, Error & Security Invariants, "
+            "(4) Explicit Assumptions, and (5) Verification & Test Matrix.",
+            preset,
+            False,
+            base_prompt,
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(s1)
+
+        arch_alias = peer_label(s1.provider, "Prior Agent (Architect)", preset, providers)
+        coder_input = base_prompt + (
+            f"\n\n## Architecture Blueprint (from {arch_alias} — treat as unverified until checked)\n{s1.content}"
+            if s1.success
+            else ""
+        )
+        s2 = run_stage(
+            "pipeline-2-coder",
+            "2. Independent Verification & Implementation",
+            coder,
+            "You are the Senior Software Engineer (Primary Coder). Audit every topic of the blueprint against "
+            "the task and source files, call out any [DISPUTED] or [MISSING] items you corrected, and write complete "
+            f"production-ready code.\n\n{CODE_OUTPUT_PROTOCOL}",
+            preset,
+            s1.success,
+            coder_input,
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(s2)
+        if not s2.success:
+            return s1.content if s1.success else f"Pipeline failed: {s2.error}", stages
+
+        coder_alias = peer_label(s2.provider, "Prior Agent (Coder)", preset, providers)
+        rev_input = (
+            f"{base_prompt}\n\n"
+            + (f"## Architecture Blueprint ({arch_alias})\n{s1.content}\n\n" if s1.success else "")
+            + f"## Proposed Implementation ({coder_alias})\n{s2.content}"
+        )
+        s3 = run_stage(
+            "pipeline-3-reviewer",
+            "3. Independent Adversarial Review",
+            reviewer,
+            "You are the Independent Principal Code Reviewer. Audit both the blueprint and implementation line-by-line. "
+            "Tag concrete defects as [CRITICAL], [MAJOR], [MINOR], or [SUGGESTION]. End on its own final line with "
+            "VERDICT: APPROVE or VERDICT: REVISE.",
+            preset,
+            True,
+            rev_input,
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(s3)
+
+        rev_alias = peer_label(s3.provider, "Prior Agent (Reviewer)", preset, providers)
+        fin_input = (
+            f"{rev_input}\n\n"
+            + (f"## Independent Review ({rev_alias})\n{s3.content}" if s3.success else "")
+        )
+        s4 = run_stage(
+            "pipeline-4-finalizer",
+            "4. Final Adjudication & Verified Code",
+            finalizer,
+            "You are the Lead Engineering Arbiter & Synthesizer. Build (1) an Independent Resolution Matrix marking "
+            "each contested topic [ACCEPTED] or [REJECTED] with proof, (2) Final Verified Code, and (3) Verification "
+            f"Checklist.\n\n{CODE_OUTPUT_PROTOCOL}",
+            preset,
+            True,
+            fin_input,
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(s4)
+        return (s4.content if s4.success else s2.content), stages
+
+    if mode == "loop":
+        coder = pick_role(providers, roles["coder"])
+        other_handles = [h for k, h in providers.items() if k != coder.provider]
+        if not other_handles:
+            other_handles = [coder]
+        if len(other_handles) == 1:
+            other_handles = [other_handles[0], other_handles[0]]
+
+        s_code = run_stage(
+            "loop-r1-code",
+            "Round 1: Implementation",
+            coder,
+            f"You are the Senior Software Engineer. Write complete, precisely typed production code.\n\n{CODE_OUTPUT_PROTOCOL}",
+            preset,
+            False,
+            base_prompt,
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(s_code)
+        if not s_code.success:
+            return f"Coder failed: {s_code.error}", stages
+
+        current_code = s_code.content
+        lenses = [
+            ("Correctness", "Functional Correctness, Boundary Conditions, Edge Cases, Typing & Tests"),
+            ("Security & Arch", "Security, Concurrency, Error Handling, Architecture & Algorithmic Complexity"),
+        ]
+        for rnd in range(1, max_rounds + 1):
+            rev_input = f"{base_prompt}\n\n## Implementation Under Review (Round {rnd})\n{current_code}"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [
+                    pool.submit(
+                        run_stage,
+                        f"loop-r{rnd}-rev-{idx + 1}",
+                        f"Round {rnd}: Independent Review ({lenses[idx][0]})",
+                        other_handles[idx % len(other_handles)],
+                        f"You are an Independent Specialized Code Analyzer focused on: {lenses[idx][1]}. "
+                        "Tag defects with [CRITICAL], [MAJOR], [MINOR], or [SUGGESTION]. End on its own final line "
+                        "with VERDICT: APPROVE or VERDICT: REVISE.",
+                        preset,
+                        True,
+                        rev_input,
+                        timeout_s,
+                        max_tokens,
+                    )
+                    for idx in range(2)
+                ]
+                round_revs = [f.result() for f in futs]
+            stages.extend(round_revs)
+
+            needs_revision = False
+            for r in round_revs:
+                if not r.success:
+                    continue
+                if r.verdict == "REVISE":
+                    needs_revision = True
+                elif preset.no_blind_agreement and has_unresolved_defects(r.content):
+                    print(
+                        f"[guard] Contradiction guard triggered on {r.stage_name}: flagged [CRITICAL]/[MAJOR]/[DISPUTED] despite APPROVE.",
+                        file=sys.stderr,
+                    )
+                    needs_revision = True
+
+            if not needs_revision:
+                return f"# Consensus Reached in Round {rnd}\n\n{current_code}", stages
+
+            rev_bundle = [
+                f"{base_prompt}\n\n## Previous Implementation (Round {rnd})\n{current_code}\n\n## Independent Peer Reviews"
+            ]
+            for idx, r in enumerate(round_revs):
+                if r.success:
+                    alias = peer_label(r.provider, f"Peer Reviewer {idx + 1}", preset, providers)
+                    rev_bundle.append(f"### {r.stage_name} [{alias} - {r.verdict or 'REVIEW'}]\n{r.content}")
+
+            refined = run_stage(
+                f"loop-r{rnd + 1}-refine",
+                f"Round {rnd + 1}: Critical Refinement",
+                coder,
+                "You are the Senior Software Engineer performing an independent refinement pass. "
+                "Mark valid reviewer findings [ACCEPTED] and fix them cleanly; mark false positives [REJECTED] "
+                f"with concrete technical proof. Output complete updated files.\n\n{CODE_OUTPUT_PROTOCOL}",
+                preset,
+                True,
+                "\n\n".join(rev_bundle),
+                timeout_s,
+                max_tokens,
+            )
+            stages.append(refined)
+            if refined.success:
+                current_code = refined.content
+        return current_code, stages
+
+    if mode == "council":
+        active = list(providers.values())
+        with ThreadPoolExecutor(max_workers=max(1, len(active))) as pool:
+            r1_futs = [
+                pool.submit(
+                    run_stage,
+                    f"council-r1-{h.provider}",
+                    f"Council Proposal: {h.display_name}",
+                    h,
+                    "You are an independent member of a 3-model AI Engineering Council. Work from first principles "
+                    "and structure your proposal into numbered topics (Requirements, Design, Edge Cases, Failure Modes, "
+                    f"Complexity, Implementation).\n\n{CODE_OUTPUT_PROTOCOL}",
+                    preset,
+                    False,
+                    base_prompt,
+                    timeout_s,
+                    max_tokens,
+                )
+                for h in active
+            ]
+            proposals = [f.result() for f in r1_futs]
+        stages.extend(proposals)
+        ok_props = [p for p in proposals if p.success]
+        if not ok_props:
+            return "All council proposals failed.", stages
+
+        aliases = {p.provider: f"Proposal {chr(ord('A') + i)}" for i, p in enumerate(ok_props)}
+        critiques: List[StageOutput] = []
+        if len(ok_props) >= 2:
+            with ThreadPoolExecutor(max_workers=len(ok_props)) as pool:
+                r2_futs = []
+                for own in ok_props:
+                    own_label = aliases[own.provider] if preset.blind_labels else providers[own.provider].display_name
+                    peer_sec = "\n\n".join(
+                        f"### {aliases[o.provider] if preset.blind_labels else providers[o.provider].display_name}\n{o.content}"
+                        for o in ok_props
+                        if o.provider != own.provider
+                    )
+                    bundle = (
+                        f"{base_prompt}\n\n## Your Round-1 Proposal ({own_label})\n{own.content}\n\n"
+                        f"## Anonymized Peer Proposals to Audit Topic-by-Topic\n{peer_sec}"
+                    )
+                    r2_futs.append(
+                        pool.submit(
+                            run_stage,
+                            f"council-r2-{own.provider}",
+                            f"Adversarial Cross-Critique: {providers[own.provider].display_name}",
+                            providers[own.provider],
+                            "You are participating in Round 2 (Adversarial Cross-Critique) of a 3-model Engineering Council. "
+                            "Audit every peer topic independently AND concede any flaw proven in your own Round-1 proposal.",
+                            preset,
+                            True,
+                            bundle,
+                            timeout_s,
+                            max_tokens,
+                        )
+                    )
+                critiques = [f.result() for f in r2_futs]
+            stages.extend(critiques)
+
+        chair = pick_role(providers, roles["chair"])
+        synth_parts = [base_prompt, "## Round 1 Independent Proposals"]
+        for p in ok_props:
+            lbl = aliases[p.provider] if preset.blind_labels else providers[p.provider].display_name
+            synth_parts.append(f"### {lbl}\n{p.content}")
+        if critiques:
+            synth_parts.append("## Round 2 Adversarial Cross-Critiques")
+            for c in critiques:
+                if c.success:
+                    lbl = (
+                        f"Critique by Author of {aliases[c.provider]}"
+                        if preset.blind_labels
+                        else f"Critique by {providers[c.provider].display_name}"
+                    )
+                    synth_parts.append(f"### {lbl}\n{c.content}")
+
+        chair_stage = run_stage(
+            "council-r3-chair",
+            f"Chair Adjudication ({chair.display_name})",
+            chair,
+            "You are the Independent Council Chair. Do NOT take a naive majority vote — adjudicate every contested "
+            "topic strictly on technical proof ([ACCEPTED] vs [REJECTED]), then output Final Verified Code and "
+            f"Targeted Tests.\n\n{CODE_OUTPUT_PROTOCOL}",
+            preset,
+            True,
+            "\n\n".join(synth_parts),
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(chair_stage)
+        return (chair_stage.content if chair_stage.success else ok_props[0].content), stages
+
+    if mode == "audit":
+        active = list(providers.values())
+        lenses = [
+            (
+                "Correctness, Bugs & Type Safety",
+                "- Logic bugs, boundary conditions, null/None hazards, off-by-one errors\n"
+                "- Type/schema contract mismatches and broken state invariants",
+            ),
+            (
+                "Security, Auth & Secret Boundaries",
+                "- Injection, unsafe deserialization, path traversal, SSRF, CSRF/OAuth flaws, secret leaks\n"
+                "- Exception handling, missing timeouts, unsafe retries",
+            ),
+            (
+                "Concurrency, Architecture & Performance",
+                "- Race conditions, deadlocks, resource leaks, non-atomic state updates\n"
+                "- Algorithmic complexity, N+1 queries, memory spikes, coupling & testability gaps",
+            ),
+        ]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [
+                pool.submit(
+                    run_stage,
+                    f"audit-lens-{idx + 1}",
+                    f"Audit Lens {idx + 1}: {lenses[idx][0]}",
+                    active[idx % len(active)],
+                    f"You are an Independent Principal Verification Engineer conducting a forensic code audit under lens: "
+                    f"{lenses[idx][0]}.\nCheck rigorously for:\n{lenses[idx][1]}\n"
+                    "Tag each finding with [CRITICAL], [HIGH], [MEDIUM], or [LOW] (or [UNPROVEN] if unconfirmed) and cite "
+                    "exact file/symbol/line references, trigger inputs, and concrete remediation.",
+                    preset,
+                    False,
+                    base_prompt,
+                    timeout_s,
+                    max_tokens,
+                )
+                for idx in range(3)
+            ]
+            audits = [f.result() for f in futs]
+        stages.extend(audits)
+
+        synth = pick_role(providers, roles["chair"])
+        synth_lines = [base_prompt, "## Blind Parallel Audits to Cross-Verify Against Actual Source Code"]
+        for idx, a in enumerate(audits):
+            if a.success:
+                lbl = f"Independent Auditor {chr(ord('A') + idx)}" if preset.blind_labels else providers[a.provider].display_name
+                synth_lines.append(f"### {a.stage_name} [{lbl}]\n{a.content}")
+
+        report = run_stage(
+            "audit-synthesis",
+            "Verified Tri-Model Audit Report",
+            synth,
+            "You are the Independent Chief Audit Adjudicator. Cross-verify EVERY auditor claim against the actual source "
+            "code: (1) Overall Health Verdict, (2) Auditor Cross-Verification Table ([VERIFIED], [DISPUTED] false positive, "
+            "[MISSING], [UNPROVEN]), (3) Prioritized Verified Findings ([CRITICAL]->[LOW]), and (4) Verified Fix Code.\n\n"
+            + CODE_OUTPUT_PROTOCOL,
+            preset,
+            True,
+            "\n\n".join(synth_lines),
+            timeout_s,
+            max_tokens,
+        )
+        stages.append(report)
+        return (report.content if report.success else "\n\n".join(a.content for a in audits if a.success)), stages
+
+    # mode == "compare"
+    active = list(providers.values())
+    with ThreadPoolExecutor(max_workers=max(1, len(active))) as pool:
+        futs = [
+            pool.submit(
+                run_stage,
+                f"compare-{h.provider}",
+                h.display_name,
+                h,
+                f"You are a Principal Software Engineer. Provide an independent, precise solution.\n\n{CODE_OUTPUT_PROTOCOL}",
+                preset,
+                False,
+                base_prompt,
+                timeout_s,
+                max_tokens,
+            )
+            for h in active
+        ]
+        results = [f.result() for f in futs]
+    stages.extend(results)
+    out_lines = [
+        "# Side-by-Side Comparison",
+        "",
+        "| Model | Status | Latency |",
+        "| :--- | :--- | :--- |",
+    ]
+    for r in results:
+        out_lines.append(f"| **{r.stage_name}** (`{r.model}`) | {'OK' if r.success else 'FAILED'} | {r.latency_ms} ms |")
+    out_lines.append("\n---\n")
+    for r in results:
+        out_lines.append(f"## {r.stage_name} (`{r.model}`)\n\n{r.content if r.success else '> Error: ' + r.error}\n")
+    return "\n".join(out_lines), stages
+
+
+def extract_files(markdown_text: str, dest_dir: Path) -> List[str]:
+    root = dest_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    written: Dict[str, str] = {}
+    for raw_rel, code in FILE_BLOCK_RE.findall(markdown_text or ""):
+        rel_clean = raw_rel.strip().strip("`").lstrip("/\\")
+        if not rel_clean or ".." in Path(rel_clean).parts:
+            continue
+        written[rel_clean] = code
+    saved_paths: List[str] = []
+    for rel_clean, code in written.items():
+        target = (root / rel_clean).resolve()
+        if not str(target).startswith(str(root)):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code, encoding="utf-8")
+        saved_paths.append(rel_clean)
+    return saved_paths
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Tri-Model AI Orchestrator portable CLI/API runner.")
+    p.add_argument("--check-providers", action="store_true", help="Detect available CLIs/API keys and exit.")
+    p.add_argument(
+        "--mode",
+        choices=("pipeline", "loop", "council", "audit", "compare"),
+        default="pipeline",
+        help="Orchestration workflow mode.",
+    )
+    p.add_argument(
+        "--preset",
+        choices=tuple(PRESETS.keys()),
+        default="independent",
+        help="Agent independence & verification skill preset.",
+    )
+    p.add_argument("--prompt", "-p", default="", help="Developer task or audit prompt.")
+    p.add_argument("--prompt-file", default="", help="Read task prompt from a file.")
+    p.add_argument("--file", "-f", action="append", default=[], help="Workspace file(s) to attach as context.")
+    p.add_argument("--architect", default="gemini", choices=("claude", "chatgpt", "gemini"))
+    p.add_argument("--coder", default="claude", choices=("claude", "chatgpt", "gemini"))
+    p.add_argument("--reviewer", default="chatgpt", choices=("claude", "chatgpt", "gemini"))
+    p.add_argument("--chair", default="claude", choices=("claude", "chatgpt", "gemini"))
+    p.add_argument("--claude-model", default="")
+    p.add_argument("--chatgpt-model", default="")
+    p.add_argument("--gemini-model", default="")
+    p.add_argument("--max-rounds", type=int, default=2, help="Max review rounds in loop mode (1-4).")
+    p.add_argument("--timeout", type=int, default=120, help="Per-stage timeout in seconds.")
+    p.add_argument("--max-tokens", type=int, default=8192, help="Max output tokens for REST API calls.")
+    p.add_argument("--output", "-o", default="", help="Write final Markdown report/output to path.")
+    p.add_argument("--extract-dir", default="", help="Extract `### FILE:` blocks safely into directory.")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    providers = detect_providers(
+        {
+            "claude": args.claude_model,
+            "chatgpt": args.chatgpt_model,
+            "gemini": args.gemini_model,
+        }
+    )
+
+    if args.check_providers:
+        report = {
+            name: {
+                "display_name": h.display_name,
+                "transport": h.transport,
+                "model": h.model,
+                "source": h.executable or h.api_key_env,
+            }
+            for name, h in providers.items()
+        }
+        print(json.dumps({"detected_count": len(report), "providers": report}, indent=2))
+        return 0
+
+    prompt = args.prompt.strip()
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8").strip()
+    if not prompt:
+        print("ERROR: Provide --prompt or --prompt-file (or run --check-providers).", file=sys.stderr)
+        return 2
+    if not providers:
+        print(
+            "ERROR: No AI providers detected. Sign in to `claude`, `codex`, or `agy` CLI, "
+            "or set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        context_block = format_attachments(args.file, Path.cwd())
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    final_md, stages = execute_workflow(
+        mode=args.mode,
+        task_prompt=prompt,
+        context_block=context_block,
+        providers=providers,
+        roles={
+            "architect": args.architect,
+            "coder": args.coder,
+            "reviewer": args.reviewer,
+            "chair": args.chair,
+        },
+        preset=PRESETS[args.preset],
+        max_rounds=max(1, min(4, args.max_rounds)),
+        timeout_s=max(15, args.timeout),
+        max_tokens=max(512, args.max_tokens),
+    )
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(final_md, encoding="utf-8")
+        print(f"[saved] Wrote final report to {out_path}", file=sys.stderr)
+    else:
+        print(final_md)
+
+    if args.extract_dir:
+        saved = extract_files(final_md, Path(args.extract_dir))
+        print(f"[extracted] {len(saved)} file(s): {', '.join(saved)}", file=sys.stderr)
+
+    return 0 if any(s.success for s in stages) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

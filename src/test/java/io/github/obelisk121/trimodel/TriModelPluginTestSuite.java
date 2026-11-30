@@ -644,6 +644,14 @@ public final class TriModelPluginTestSuite {
         assertTrue(!balancedPeerPrompt.contains("ANTI-SYCOPHANCY"), "Balanced preset omits strict adversarial block");
         assertTrue(balancedPeerPrompt.contains("HIGH-PRECISION DETAIL"), "Balanced preset still retains detail precision");
 
+        AgentSkillConfig hardened = AgentSkillConfig.forPreset(AgentSkillConfig.Preset.PRODUCTION_HARDENED);
+        assertEquals(AgentSkillConfig.Preset.PRODUCTION_HARDENED, hardened.detectPreset(), "Production Hardened preset detected");
+        assertEquals(8, hardened.enabledSkills().size(), "All 8 AgentSkills active in Production Hardened preset");
+        String hardenedPrompt = PromptTemplates.reviewerSystem(hardened, "");
+        assertTrue(hardenedPrompt.contains("SURGICAL BLAST-RADIUS"), "Surgical blast-radius skill injected");
+        assertTrue(hardenedPrompt.contains("SECURITY & SECRET-BOUNDARY HARDENING"), "Security threat guard skill injected");
+        assertTrue(hardenedPrompt.contains("EXECUTABLE REGRESSION & BOUNDARY TEST PROOF"), "Regression test proof skill injected");
+
         // 2. Blind peer labeling in Parallel Council Cross-Critique (no model brand names leaked!)
         AtomicReference<String> critiquePromptSeen = new AtomicReference<>();
         Map<ModelProviderType, ModelClient> councilMocks = new EnumMap<>(ModelProviderType.class);

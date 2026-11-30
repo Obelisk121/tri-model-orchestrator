@@ -99,7 +99,13 @@ By default (**`Independent & Precise`** profile, switchable directly in the Tool
 - **High-Precision Detail & Evidence:** Requires exact file paths, symbol names, types, boundary inputs, exception classes, and complexity instead of vague advice.
 - **Blind Peer Labels:** Hides model brand names (`Claude`, `ChatGPT`, `Gemini`) inside peer handoff prompts (`Proposal A`, `Prior Agent (Coder)`, `Independent Auditor B`) to eliminate brand/authority bias while preserving full model attribution in the PyCharm Timeline UI.
 - **Devil's Advocate Stress-Testing (`Strict Adversarial` profile):** Actively builds concrete breaking inputs and traces failure sequences before accepting any peer solution.
+- **Surgical Blast-Radius, Security & Regression Guards (`Production Hardened` profile):** Enforces minimal diff blast radius and backward-compatible signatures, audits untrusted input/secret boundaries, and requires executable nominal/boundary/failure regression tests.
 - **Contradiction Guard:** In Iterative Loop mode, if a reviewer writes `VERDICT: APPROVE` while still flagging `[CRITICAL]`, `[MAJOR]`, or `[DISPUTED]` defects, the engine automatically enforces a refinement round.
+
+### Portable AI Agent Skills (`SKILL.md` Catalog)
+
+This branch also packages **6 standalone Agent Skills** under [`skills/`](skills/README.md) (for Claude Code, Cursor, GitHub Copilot, Codex CLI, Google Antigravity `agy`, and **Agensi.io**):
+`tri-model-code-pipeline`, `tri-model-adversarial-council`, `anti-sycophancy-peer-review`, `jetbrains-diagnostics-surgical-fixer`, `tri-model-security-redteam-audit`, and `tri-model-tdd-regression-forge`. Run `./scripts/package-agensi-skills.sh` to validate and build upload-ready `.zip` bundles in `build/agensi-skills/`.
 
 ---
 

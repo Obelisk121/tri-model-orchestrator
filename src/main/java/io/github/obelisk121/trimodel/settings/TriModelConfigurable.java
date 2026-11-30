@@ -76,6 +76,9 @@ public final class TriModelConfigurable implements SearchableConfigurable {
     private JBCheckBox skillDetailPrecisionCheck;
     private JBCheckBox skillBlindLabelsCheck;
     private JBCheckBox skillDevilsAdvocateCheck;
+    private JBCheckBox skillSurgicalDiffCheck;
+    private JBCheckBox skillSecurityGuardCheck;
+    private JBCheckBox skillRegressionProofCheck;
     private boolean syncingSkillControls = false;
     private JSpinner timeoutSpinner;
     private JSpinner maxTokensSpinner;
@@ -188,6 +191,12 @@ public final class TriModelConfigurable implements SearchableConfigurable {
                 + " — hide peer model brand names in handoffs");
         skillDevilsAdvocateCheck = new JBCheckBox(AgentSkill.DEVILS_ADVOCATE.getDisplayName()
                 + " — construct breaking inputs & adversarial edge-case traces");
+        skillSurgicalDiffCheck = new JBCheckBox(AgentSkill.SURGICAL_MINIMAL_DIFF.getDisplayName()
+                + " — preserve public APIs, unrelated formatting & minimal blast radius");
+        skillSecurityGuardCheck = new JBCheckBox(AgentSkill.SECURITY_THREAT_GUARD.getDisplayName()
+                + " — audit untrusted inputs, injection/traversal sinks & secret boundaries");
+        skillRegressionProofCheck = new JBCheckBox(AgentSkill.REGRESSION_TEST_PROOF.getDisplayName()
+                + " — require concrete nominal, boundary & failure regression tests");
 
         skillPresetBox.addActionListener(e -> {
             if (syncingSkillControls) return;
@@ -210,6 +219,9 @@ public final class TriModelConfigurable implements SearchableConfigurable {
         skillDetailPrecisionCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
         skillBlindLabelsCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
         skillDevilsAdvocateCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
+        skillSurgicalDiffCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
+        skillSecurityGuardCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
+        skillRegressionProofCheck.addActionListener(e -> updatePresetFromCheckboxes.run());
 
         timeoutSpinner = new JSpinner(new SpinnerNumberModel(120, 15, 600, 15));
         maxTokensSpinner = new JSpinner(new SpinnerNumberModel(8192, 512, 65536, 512));
@@ -228,6 +240,9 @@ public final class TriModelConfigurable implements SearchableConfigurable {
                 .addComponent(skillDetailPrecisionCheck)
                 .addComponent(skillBlindLabelsCheck)
                 .addComponent(skillDevilsAdvocateCheck)
+                .addComponent(skillSurgicalDiffCheck)
+                .addComponent(skillSecurityGuardCheck)
+                .addComponent(skillRegressionProofCheck)
                 .addSeparator(8)
                 .addLabeledComponent("Architect / Planner role:", architectBox)
                 .addLabeledComponent("Primary Coder role:", coderBox)
@@ -258,6 +273,9 @@ public final class TriModelConfigurable implements SearchableConfigurable {
             skillDetailPrecisionCheck.setSelected(cfg.detailPrecision);
             skillBlindLabelsCheck.setSelected(cfg.anonymizedBlindReview);
             skillDevilsAdvocateCheck.setSelected(cfg.devilsAdvocate);
+            skillSurgicalDiffCheck.setSelected(cfg.surgicalMinimalDiff);
+            skillSecurityGuardCheck.setSelected(cfg.securityThreatGuard);
+            skillRegressionProofCheck.setSelected(cfg.regressionTestProof);
             skillPresetBox.setSelectedItem(cfg.detectPreset());
         } finally {
             syncingSkillControls = false;
@@ -271,6 +289,9 @@ public final class TriModelConfigurable implements SearchableConfigurable {
         cfg.detailPrecision = skillDetailPrecisionCheck.isSelected();
         cfg.anonymizedBlindReview = skillBlindLabelsCheck.isSelected();
         cfg.devilsAdvocate = skillDevilsAdvocateCheck.isSelected();
+        cfg.surgicalMinimalDiff = skillSurgicalDiffCheck.isSelected();
+        cfg.securityThreatGuard = skillSecurityGuardCheck.isSelected();
+        cfg.regressionTestProof = skillRegressionProofCheck.isSelected();
         return cfg;
     }
 

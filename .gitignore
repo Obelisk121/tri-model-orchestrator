@@ -18,3 +18,11 @@ out/
 # OS
 .DS_Store
 Thumbs.db
+
+# Python bytecode & scratch skill outputs
+__pycache__/
+*.py[cod]
+.tri-model-*.md
+.audit-sinks.*
+.diagnostics-bundle.md
+.security-audit-report.md
