@@ -42,6 +42,7 @@ Avoid placeholder comments like '# ... rest of code ...' — always write comple
 CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)"
 SNAPSHOT_SKIP_DIRS = {
     ".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", "node_modules",
+    ".agents", ".claude", ".codex", ".cursor", ".gemini",
     ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
     ".ruff_cache", "build", "dist", "out", "target", "coverage", "vendor",
 }
@@ -334,6 +335,8 @@ def invoke_provider(
             stdin_bytes = combined.encode("utf-8")
         else:
             cmd = [handle.executable, "--output-format", "text", "--disable-slash-commands"]
+            if valid_dirs:
+                cmd.extend(["--effort", "medium"])
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
             for d in valid_dirs:

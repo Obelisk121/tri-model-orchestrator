@@ -1216,15 +1216,50 @@ public final class TriModelPluginTestSuite {
         assertEquals("/opt/repo/common", codexArgs.get(codexAddIdx + 1), "Codex secondary --add-dir value");
         assertEquals("-", codexArgs.get(codexArgs.size() - 1), "Codex stdin '-' stays at final positional slot");
 
-        // 4. Google Antigravity (agy) CLI arg normalization (--add-dir before -p "{prompt}")
+        // 4. Google Antigravity (agy) CLI arg normalization (stream-json + --effort medium + --add-dir before -p "{prompt}")
         List<String> agyArgs = CliModelClient.normalizeArgsForExecution(
                 ModelProviderType.GEMINI, "agy",
                 List.of("--output-format", "text", "--disable-slash-commands", "-p", "{prompt}"),
                 "gemini-4-neon-high", List.of("/opt/repo/waypost"));
         int agyAddIdx = agyArgs.indexOf("--add-dir");
         int agyPromptFlagIdx = agyArgs.indexOf("-p");
+        int agyFormatIdx = agyArgs.indexOf("--output-format");
+        int agyEffortIdx = agyArgs.indexOf("--effort");
         assertTrue(agyAddIdx >= 0 && agyAddIdx < agyPromptFlagIdx, "agy places --add-dir before -p flag");
         assertEquals("/opt/repo/waypost", agyArgs.get(agyAddIdx + 1), "agy --add-dir path");
+        assertEquals("stream-json", agyArgs.get(agyFormatIdx + 1),
+                "agy upgrades workspace runs to stream-json for live step heartbeats");
+        assertTrue(agyEffortIdx >= 0 && "medium".equals(agyArgs.get(agyEffortIdx + 1)),
+                "agy injects --effort medium for bounded workspace runs");
+
+        // Verify agy stream-json NDJSON parser extracts final response, real token counts, and partial text_delta
+        String agyNdjsonSuccess = """
+                {"session_id":"s1","event":"init","init":{"model":"gemini-4-neon-high"}}
+                {"session_id":"s1","event":"step_update","step_update":{"step_index":1,"step_type":"tool","text_delta":"","usage":{"input_tokens":8000,"output_tokens":40}}}
+                {"session_id":"s1","event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"[MAJOR] Missing lock.\\nVERDICT: REVISE","usage":{"input_tokens":12400,"output_tokens":185}}}
+                {"session_id":"s1","event":"result","result":{"status":"SUCCESS","response":"[MAJOR] Missing lock.\\nVERDICT: REVISE","usage":{"input_tokens":12400,"output_tokens":185}}}
+                """;
+        CliModelClient.ParsedCliOutput parsedAgy = CliModelClient.parseAgyStreamOrTextOutput(agyNdjsonSuccess);
+        assertEquals("[MAJOR] Missing lock.\nVERDICT: REVISE", parsedAgy.content(), "Extracted final response from agy stream-json");
+        assertEquals(12400L, parsedAgy.inputTokens(), "Extracted input_tokens from agy result.usage");
+        assertEquals(185L, parsedAgy.outputTokens(), "Extracted output_tokens from agy result.usage");
+
+        String agyNdjsonInterrupted = """
+                {"session_id":"s2","event":"init","init":{"model":"gemini-4-neon-high"}}
+                {"session_id":"s2","event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"Partial review finding 1","usage":{"input_tokens":9500,"output_tokens":60}}}
+                """;
+        CliModelClient.ParsedCliOutput parsedPartial = CliModelClient.parseAgyStreamOrTextOutput(agyNdjsonInterrupted);
+        assertEquals("Partial review finding 1", parsedPartial.content(), "Salvaged partial text_delta when result event missing");
+        assertEquals(9500L, parsedPartial.inputTokens(), "Salvaged step_update input_tokens");
+
+        String agyToolOnly = """
+                {"session_id":"s3","event":"init","init":{"model":"gemini-4-neon-high"}}
+                {"session_id":"s3","event":"step_update","step_update":{"step_index":1,"step_type":"tool","text_delta":"","usage":{"input_tokens":4000,"output_tokens":20}}}
+                """;
+        assertEquals("", CliModelClient.parseAgyStreamOrTextOutput(agyToolOnly).content(),
+                "Tool-only NDJSON must not leak raw JSON lines as partial response content");
+        assertEquals("Plain text response", CliModelClient.parseAgyStreamOrTextOutput("Plain text response").content(),
+                "Plain text output passes through unchanged");
 
         // 5. ProcessBuilder working directory actually launches inside authorized directory (not user.home)
         Path tempWorkspace = Files.createTempDirectory("trimodel-cli-workdir-");
@@ -1250,9 +1285,11 @@ public final class TriModelPluginTestSuite {
         Path fakeHome = Files.createTempDirectory("trimodel-fake-home-");
         Path repoRoot = Files.createDirectories(fakeHome.resolve("projects/waypost"));
         Path srcDir = Files.createDirectories(repoRoot.resolve("src/waypost"));
+        Path agentsSkillDir = Files.createDirectories(repoRoot.resolve(".agents/skills/waypost-locking"));
         Path sshDir = Files.createDirectories(fakeHome.resolve(".ssh"));
         Files.writeString(repoRoot.resolve("pyproject.toml"), "[project]\nname = 'waypost'\n", StandardCharsets.UTF_8);
         Path routerPy = Files.writeString(srcDir.resolve("router.py"), "def route(x: int) -> int:\n    return x + 1\n", StandardCharsets.UTF_8);
+        Files.writeString(agentsSkillDir.resolve("SKILL.md"), "# Internal repo skill that must not appear in tree\n", StandardCharsets.UTF_8);
         Files.writeString(repoRoot.resolve(".env"), "DATABASE_SECRET=do_not_leak_123456\n", StandardCharsets.UTF_8);
         Files.writeString(repoRoot.resolve(".env.example"), "DATABASE_SECRET=changeme\n", StandardCharsets.UTF_8);
         Files.writeString(sshDir.resolve("id_rsa"), "PRIVATE_KEY_MATERIAL", StandardCharsets.UTF_8);
@@ -1292,6 +1329,7 @@ public final class TriModelPluginTestSuite {
                     WorkspacePathService.collectDirectorySnapshot(repoRoot, 10, 50_000);
             assertTrue(snap.treeMarkdown().contains("src/waypost/router.py"), "Snapshot tree includes router.py");
             assertTrue(!snap.treeMarkdown().contains("\n.env\n"), "Snapshot tree excludes secret .env");
+            assertTrue(!snap.treeMarkdown().contains(".agents/"), "Snapshot tree excludes target-repo .agents skills directory");
             assertTrue(snap.attachments().stream().anyMatch(a -> "src/waypost/router.py".equals(a.relativePath())),
                     "Snapshot attaches router.py");
             assertTrue(snap.attachments().stream().noneMatch(a -> a.content().contains("do_not_leak_123456")),

@@ -46,7 +46,7 @@ public final class CliModelClient implements ModelClient {
             "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
     public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
-    private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 90;
+    private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 120;
     private static final long PATH_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final String MISSING_EXE_SENTINEL = "__MISSING__";
 
@@ -72,6 +72,14 @@ public final class CliModelClient implements ModelClient {
             boolean timedOut,
             boolean cancelled,
             String launchError
+    ) {
+    }
+
+    public record ParsedCliOutput(
+            String content,
+            long inputTokens,
+            long outputTokens,
+            String errorMessage
     ) {
     }
 
@@ -186,21 +194,24 @@ public final class CliModelClient implements ModelClient {
             int baseTimeoutSec = computeEffectiveCliTimeoutSeconds(
                     request.timeoutSeconds(), !validAuthorizedDirs.isEmpty());
             long baseDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(baseTimeoutSec);
-            long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 2L, 720L));
+            long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 3L, 900L));
             long heartbeatWindowNanos = TimeUnit.SECONDS.toNanos(ACTIVITY_HEARTBEAT_WINDOW_SECONDS);
+            String canonicalExe = canonicalCliName(executable);
 
             while (process.isAlive()) {
                 if (isCancelled != null && isCancelled.getAsBoolean()) {
-                    process.destroyForcibly();
+                    destroyProcessTree(process);
                     return ModelResponse.error(providerType, modelLabel, "Cancelled", elapsedMs(startNanos));
                 }
                 long now = System.nanoTime();
                 boolean pastBaseDeadline = now > baseDeadlineNanos;
                 boolean recentlyActive = (now - lastActivityNanos.get()) <= heartbeatWindowNanos;
                 if ((pastBaseDeadline && !recentlyActive) || now > hardCeilingNanos) {
-                    process.destroyForcibly();
+                    destroyProcessTree(process);
                     outThread.join(500);
-                    String partialOut = stripAnsiAndControl(stdout.toString()).trim();
+                    ParsedCliOutput partialParsed = parseCliStdout(
+                            canonicalExe, stripAnsiAndControl(stdout.toString()).trim());
+                    String partialOut = partialParsed.content().trim();
                     if (partialOut.length() > 160) {
                         return ModelResponse.ok(
                                 providerType,
@@ -208,8 +219,8 @@ public final class CliModelClient implements ModelClient {
                                 partialOut + "\n\n> *[Note: CLI reached time limit after "
                                         + (elapsedMs(startNanos) / 1000) + "s; showing partial output captured so far.]*",
                                 "",
-                                0,
-                                0,
+                                partialParsed.inputTokens(),
+                                partialParsed.outputTokens(),
                                 elapsedMs(startNanos)
                         );
                     }
@@ -225,16 +236,25 @@ public final class CliModelClient implements ModelClient {
             errThread.join(2000);
 
             int exitCode = process.exitValue();
-            String outputText = stripAnsiAndControl(stdout.toString()).trim();
+            String rawOutput = stripAnsiAndControl(stdout.toString()).trim();
             String errText = stripAnsiAndControl(stderr.toString()).trim();
+            ParsedCliOutput parsed = parseCliStdout(canonicalExe, rawOutput);
+            String outputText = parsed.content().trim();
 
             if (exitCode != 0) {
-                String detail = extractCliErrorDetail(providerType, executable, errText, outputText);
+                String detail = (parsed.errorMessage() != null && !parsed.errorMessage().isBlank())
+                        ? parsed.errorMessage()
+                        : extractCliErrorDetail(providerType, executable, errText, outputText.isBlank() ? rawOutput : outputText);
                 if (detail.length() > 500) {
                     detail = detail.substring(0, 500) + "...";
                 }
                 return ModelResponse.error(providerType, modelLabel,
                         "CLI '" + executable + "' exited with code " + exitCode + (detail.isBlank() ? "" : ": " + detail),
+                        elapsedMs(startNanos));
+            }
+            if (outputText.isBlank() && parsed.errorMessage() != null && !parsed.errorMessage().isBlank()) {
+                return ModelResponse.error(providerType, modelLabel,
+                        "CLI '" + executable + "' failed: " + parsed.errorMessage(),
                         elapsedMs(startNanos));
             }
             if (outputText.isBlank()) {
@@ -244,10 +264,18 @@ public final class CliModelClient implements ModelClient {
                         elapsedMs(startNanos));
             }
 
-            return ModelResponse.ok(providerType, modelLabel, outputText, "", 0, 0, elapsedMs(startNanos));
+            return ModelResponse.ok(
+                    providerType,
+                    modelLabel,
+                    outputText,
+                    "",
+                    parsed.inputTokens(),
+                    parsed.outputTokens(),
+                    elapsedMs(startNanos)
+            );
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroyForcibly();
+            destroyProcessTree(process);
             return ModelResponse.error(providerType, modelLabel, "Interrupted", elapsedMs(startNanos));
         }
     }
@@ -840,13 +868,20 @@ public final class CliModelClient implements ModelClient {
         }
 
         if ("agy".equals(canonical)) {
-            // Antigravity CLI uses --output-format text and -p "{prompt}" (rejects -o and empty -p "")
+            // Antigravity CLI uses -p "{prompt}" (rejects -o and empty -p "").
+            // For workspace runs (!cleanDirs.isEmpty()), use --output-format stream-json so every tool/thought step
+            // streams NDJSON heartbeats to stdout (preventing silent stdout timeout kills) and --effort medium to avoid
+            // excessive 70-step repo crawls on review/audit turns.
             boolean hasPromptPlaceholder = out.stream().anyMatch(t -> t.contains("{prompt}"));
             if (out.isEmpty() || !hasPromptPlaceholder) {
                 List<String> agyArgs = new ArrayList<>();
                 agyArgs.add("--output-format");
-                agyArgs.add("text");
+                agyArgs.add(cleanDirs.isEmpty() ? "text" : "stream-json");
                 agyArgs.add("--disable-slash-commands");
+                if (!cleanDirs.isEmpty()) {
+                    agyArgs.add("--effort");
+                    agyArgs.add("medium");
+                }
                 if (concreteModel) {
                     agyArgs.add("--model");
                     agyArgs.add(selectedModelId.trim());
@@ -865,8 +900,20 @@ public final class CliModelClient implements ModelClient {
                 }
             }
             if (!cleanDirs.isEmpty()) {
+                for (int i = 0; i < out.size(); i++) {
+                    String tok = out.get(i);
+                    if ("--output-format".equals(tok) && i + 1 < out.size() && "text".equalsIgnoreCase(out.get(i + 1))) {
+                        out.set(i + 1, "stream-json");
+                    } else if ("--output-format=text".equalsIgnoreCase(tok)) {
+                        out.set(i, "--output-format=stream-json");
+                    }
+                }
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
                 int insertPos = findAgyFlagInsertIndex(out);
+                if (!containsFlag(out, "--effort")) {
+                    out.add(insertPos++, "--effort");
+                    out.add(insertPos++, "medium");
+                }
                 for (String dir : cleanDirs) {
                     if (!existingAddDirs.contains(dir)) {
                         out.add(insertPos++, "--add-dir");
@@ -1534,6 +1581,130 @@ public final class CliModelClient implements ModelClient {
             }
         }
         return "";
+    }
+
+    static ParsedCliOutput parseCliStdout(String canonicalCli, String rawStdout) {
+        if ("agy".equals(canonicalCli)) {
+            return parseAgyStreamOrTextOutput(rawStdout);
+        }
+        return new ParsedCliOutput(rawStdout == null ? "" : rawStdout.trim(), 0L, 0L, null);
+    }
+
+    public static ParsedCliOutput parseAgyStreamOrTextOutput(String rawStdout) {
+        if (rawStdout == null || rawStdout.isBlank()) {
+            return new ParsedCliOutput("", 0L, 0L, null);
+        }
+        boolean sawAgyEvent = false;
+        String finalResponse = "";
+        StringBuilder deltaBuffer = new StringBuilder();
+        int lastTextStepIndex = -1;
+        long stepInputTokens = 0L;
+        long stepOutputTokens = 0L;
+        long resultInputTokens = 0L;
+        long resultOutputTokens = 0L;
+        String resultError = null;
+
+        for (String rawLine : rawStdout.split("\\R")) {
+            String line = rawLine.trim();
+            if (!line.startsWith("{") || !line.endsWith("}")) {
+                continue;
+            }
+            try {
+                JsonObject obj = JsonParser.parseString(line).getAsJsonObject();
+                if (!obj.has("event") || !obj.get("event").isJsonPrimitive()) {
+                    continue;
+                }
+                sawAgyEvent = true;
+                String event = obj.get("event").getAsString();
+                if ("step_update".equals(event) && obj.has("step_update") && obj.get("step_update").isJsonObject()) {
+                    JsonObject su = obj.getAsJsonObject("step_update");
+                    String stepType = getJsonString(su, "step_type");
+                    String delta = getJsonString(su, "text_delta");
+                    if (!delta.isEmpty() && !"tool".equalsIgnoreCase(stepType)) {
+                        int stepIdx = (int) getJsonLong(su, "step_index", -1L);
+                        if (deltaBuffer.length() > 0 && stepIdx != lastTextStepIndex && lastTextStepIndex != -1) {
+                            deltaBuffer.append("\n\n");
+                        }
+                        deltaBuffer.append(delta);
+                        lastTextStepIndex = stepIdx;
+                    }
+                    if (su.has("usage") && su.get("usage").isJsonObject()) {
+                        JsonObject usage = su.getAsJsonObject("usage");
+                        stepInputTokens = Math.max(stepInputTokens, getJsonLong(usage, "input_tokens", 0L));
+                        stepOutputTokens += getJsonLong(usage, "output_tokens", 0L);
+                    }
+                } else if ("result".equals(event) && obj.has("result") && obj.get("result").isJsonObject()) {
+                    JsonObject res = obj.getAsJsonObject("result");
+                    String status = getJsonString(res, "status");
+                    String resp = getJsonString(res, "response");
+                    if (!resp.isBlank()) {
+                        finalResponse = resp.trim();
+                    }
+                    if (res.has("usage") && res.get("usage").isJsonObject()) {
+                        JsonObject usage = res.getAsJsonObject("usage");
+                        resultInputTokens = getJsonLong(usage, "input_tokens", 0L);
+                        resultOutputTokens = getJsonLong(usage, "output_tokens", 0L);
+                    }
+                    if (res.has("error") && !res.get("error").isJsonNull()) {
+                        resultError = res.get("error").isJsonPrimitive()
+                                ? res.get("error").getAsString()
+                                : res.get("error").toString();
+                    } else if (!status.isBlank() && !"SUCCESS".equalsIgnoreCase(status) && finalResponse.isBlank()) {
+                        resultError = "Antigravity CLI finished with status: " + status;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (!sawAgyEvent) {
+            return new ParsedCliOutput(rawStdout.trim(), 0L, 0L, null);
+        }
+        String content = !finalResponse.isBlank() ? finalResponse : deltaBuffer.toString().trim();
+        long inTok = resultInputTokens > 0 ? resultInputTokens : stepInputTokens;
+        long outTok = resultOutputTokens > 0 ? resultOutputTokens : stepOutputTokens;
+        return new ParsedCliOutput(content, inTok, outTok, resultError);
+    }
+
+    private static String getJsonString(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull() || !obj.get(key).isJsonPrimitive()) {
+            return "";
+        }
+        try {
+            return obj.get(key).getAsString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static long getJsonLong(JsonObject obj, String key, long fallback) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull() || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        try {
+            return obj.get(key).getAsLong();
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static void destroyProcessTree(Process process) {
+        if (process == null) {
+            return;
+        }
+        try {
+            process.descendants().forEach(ph -> {
+                try {
+                    ph.destroyForcibly();
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
+        }
+        try {
+            process.destroyForcibly();
+        } catch (Exception ignored) {
+        }
     }
 
     private static long elapsedMs(long startNanos) {

@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>io.github.obelisk121.trimodel</id>
     <name>Tri-Model AI Orchestrator</name>
-    <version>1.6.1</version>
+    <version>1.6.2</version>
     <vendor email="oabaiadze@gmail.com" url="https://github.com/Obelisk121/tri-model-orchestrator">Oto Abaiadze</vendor>
     <idea-version since-build="242"/>
 
@@ -23,6 +23,12 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <b>1.6.2</b>
+    <ul>
+      <li><b>Fixed Google Gemini (<code>agy</code>) 360s Timeout on Workspace Reviews &amp; Audits:</b> Upgraded <code>agy</code> workspace invocations from buffered <code>--output-format text</code> (which emitted 0 stdout bytes until exit and defeated the activity heartbeat) to <code>--output-format stream-json</code> with <code>--effort medium</code>, streaming NDJSON <code>step_update</code> heartbeats on every tool call/thought step, extracting real <code>input_tokens</code>/<code>output_tokens</code> usage, and salvaging partial streamed text without leaking raw JSON.</li>
+      <li><b>Bounded Tool Turns &amp; Target-Repo Agent Folder Exclusion:</b> Excluded target-repository agent folders (<code>.agents</code>, <code>.claude</code>, <code>.codex</code>, <code>.cursor</code>, <code>.gemini</code>) from workspace trees and added strict tool-turn bounds so CLI reviewers do not read target-repo <code>SKILL.md</code> files or launch 70-step repo-wide grep crawls during code review.</li>
+      <li><b>Full Process-Tree Cleanup:</b> Terminates all descendant subprocesses (<code>process.descendants()</code>) before destroying a timed-out or cancelled CLI process.</li>
+    </ul>
     <b>1.6.1</b>
     <ul>
       <li><b>Lightweight CLI Context &amp; Zero-Read Tree Discovery:</b> When using local CLIs (<code>claude</code>, <code>codex</code>, <code>agy</code>), folder audits now pass only the compact 1&ndash;2 KB <b>Workspace File Tree</b> instead of duplicating 120 KB of inline file dumps in the prompt, and directory tree scanning uses metadata-only checks without opening file streams.</li>

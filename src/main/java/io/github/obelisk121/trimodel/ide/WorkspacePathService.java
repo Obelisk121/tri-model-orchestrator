@@ -54,6 +54,7 @@ public final class WorkspacePathService {
 
     private static final Set<String> SKIP_DIRS = Set.of(
             ".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", ".mvn",
+            ".agents", ".claude", ".codex", ".cursor", ".gemini",
             "node_modules", ".venv", "venv", "env", "__pycache__",
             ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".nox",
             "build", "dist", "out", "target", ".next", ".nuxt", ".turbo",

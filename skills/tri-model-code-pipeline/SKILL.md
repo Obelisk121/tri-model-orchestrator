@@ -12,7 +12,7 @@ compatibility: >-
   API keys, or native blind subagent handoffs.
 metadata:
   author: Oto Abaiadze
-  version: "1.6.1"
+  version: "1.6.2"
   category: multi-agent-engineering
 ---
 

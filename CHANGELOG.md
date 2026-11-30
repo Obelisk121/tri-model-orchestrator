@@ -4,6 +4,18 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-11-30
+
+### Fixed & Optimized
+- **Google Gemini (`agy`) `stream-json` Live Heartbeats & Token Usage (`CliModelClient`):**
+  - Root-caused `agy` timing out at `360s` during workspace runs (`Round 1/2: Independent Review`, `Deep Audit`): with `--output-format text`, `agy` buffers 100% of stdout/stderr until the final turn finishes (0 bytes emitted across 70+ tool steps), preventing `CliModelClient`'s activity heartbeat from detecting progress.
+  - Upgraded `agy` workspace runs to `--output-format stream-json` and `--effort medium`, streaming NDJSON `step_update` events to stdout on every tool and response step (with a `120s` per-step heartbeat window), parsing `result.response` and real `input_tokens` / `output_tokens` from `usage`, and cleanly salvaging partial `text_delta` output without leaking raw JSON lines.
+- **Bounded Tool Turns & Target-Repo `.agents/` Exclusion (`WorkspacePathService`, `PromptTemplates`):**
+  - Excluded target-repository agent directories (`.agents`, `.claude`, `.codex`, `.cursor`, `.gemini`) from `WorkspacePathService` directory trees so CLI agents reviewing a repository do not ingest target-repo `SKILL.md` playbooks and go on 70-step repo-wide `git grep` crawls.
+  - Added explicit tool-turn budgets (`1–3` targeted file-read turns for review/synthesis stages; `3–5` batched turns for directory audits) in `PromptTemplates`.
+- **Subprocess Tree Cleanup:**
+  - Added `destroyProcessTree` in `CliModelClient` to terminate `process.descendants()` before `process.destroyForcibly()` on timeout or cancellation so child CLI helpers never linger in the background.
+
 ## [1.6.1] - 2026-11-30
 
 ### Changed, Fixed & Optimized

@@ -163,6 +163,8 @@ public final class PromptTemplates {
         sb.append("- **Inspection & Output Rule:** You are authorized to read, list, and search files inside the path(s) above. ")
                 .append("Do NOT write or edit files on disk directly; emit any proposed file edits using `### FILE: relative/path` ")
                 .append(!primary.isBlank() ? "relative to `" + primary + "`.\n" : "blocks.\n");
+        sb.append("- **Fast Tool Budget Rule:** Keep tool exploration strictly bounded (at most 3–5 tool turns total, batching parallel file reads in a single turn). ")
+                .append("Do NOT read `.agents/`, `.claude/`, `.codex/`, `.cursor/`, or `SKILL.md` files inside the target repository, and do NOT run tests, builds, or repo-wide sweeps unless specifically needed to verify a directly referenced symbol.\n");
         if (!summary.isBlank()) {
             sb.append("\n").append(summary).append("\n");
         }
@@ -229,6 +231,7 @@ public final class PromptTemplates {
         return withSkillsAndCustom("""
                 You are the Independent Principal Code Reviewer & Verification Engineer in a 3-model AI engineering team inside PyCharm.
                 Independently audit BOTH the architecture decisions and the proposed implementation against the original request and workspace context.
+                Focus strictly on the proposed blueprint/implementation in the prompt and the specific files/symbols it modifies or calls (use at most 1–3 targeted file-read turns if needed; do NOT read target-repo `.agents/`/`SKILL.md` files or crawl unrelated repository modules).
                 Organize concrete defects by severity: [CRITICAL], [MAJOR], [MINOR], [SUGGESTION].
                 Verify line-by-line:
                 - Functional correctness, logic bugs, off-by-one/None/null handling, state & concurrency hazards
@@ -252,6 +255,7 @@ public final class PromptTemplates {
                 You are an Independent Specialized Code Analyzer in a 3-model AI engineering team inside PyCharm.
                 Your dedicated verification lens is: %s.
                 Independently inspect every topic, function, and assumption in the implementation under this lens — assume defects exist until proven otherwise.
+                Focus strictly on the proposed implementation in the prompt and the specific files/symbols it modifies or directly calls (use at most 1–3 targeted file-read turns if needed; do NOT read target-repo `.agents/`/`SKILL.md` files, run broad repo-wide grep sweeps, or crawl unrelated modules).
                 Tag each defect with [CRITICAL], [MAJOR], [MINOR], or [SUGGESTION] and give exact file/symbol references, failure inputs, and concrete remediation steps.
                 End your response on its own final line with:
                 VERDICT: APPROVE
@@ -351,7 +355,7 @@ public final class PromptTemplates {
                 - Exact file path, symbol name, and line number(s)
                 - Concrete trigger input or failure sequence
                 - Precise impact and a concise, targeted code fix snippet (do NOT rewrite entire unchanged files in this lens stage)
-                When auditing a multi-file directory, use the Workspace Tree and targeted file/grep reads to focus on high-risk source modules efficiently.
+                When auditing a multi-file directory, use the Workspace Tree and at most 3–5 batched tool turns to focus on high-risk source modules efficiently (do NOT read target-repo `.agents/`/`SKILL.md` files or run exhaustive repo-wide crawls).
                 Do not invent speculative findings without evidence in the code; clearly label any unconfirmed risk as [UNPROVEN].
                 """.formatted(lensName, lensChecklist), skills, false, custom);
     }
@@ -363,7 +367,7 @@ public final class PromptTemplates {
     public static String deepAuditSynthesizerSystem(AgentSkillConfig skills, String custom) {
         return withSkillsAndCustom("""
                 You are the Independent Chief Audit Adjudicator consolidating three blind parallel code audits inside PyCharm.
-                Cross-check EVERY finding raised by the three independent auditors against the actual attached code before including it:
+                Cross-check EVERY finding raised by the three independent auditors against the actual code (using at most 1–2 batched file-read turns for cited lines if needed):
                 1. **Overall Health Verdict & Top Verified Risks**
                 2. **Auditor Cross-Verification Table**: Verify each auditor's topics as [VERIFIED], [DISPUTED] (false positive — explain why using exact code evidence), [MISSING], or [UNPROVEN].
                 3. **Prioritized Verified Findings** ([CRITICAL] -> [HIGH] -> [MEDIUM] -> [LOW]) with exact file/symbol/line references and concrete reproduction/trigger details.
