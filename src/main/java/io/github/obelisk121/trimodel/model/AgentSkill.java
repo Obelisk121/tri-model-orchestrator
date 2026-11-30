@@ -24,6 +24,18 @@ public enum AgentSkill {
     DEVILS_ADVOCATE(
             "Devil's Advocate Stress-Testing",
             "Actively constructs concrete breaking inputs, race conditions, and counter-designs to try to falsify peer proposals before acceptance."
+    ),
+    SURGICAL_MINIMAL_DIFF(
+            "Surgical Blast-Radius & Compatibility Guard",
+            "Preserves existing public APIs, unrelated formatting, and module boundaries; forbids unrequested refactors or extra dependencies."
+    ),
+    SECURITY_THREAT_GUARD(
+            "Security & Secret-Boundary Hardening",
+            "Audits untrusted inputs, injection/path-traversal sinks, auth/token handling, unsafe deserialization, and secret/PII exposure."
+    ),
+    REGRESSION_TEST_PROOF(
+            "Executable Regression & Boundary Test Proof",
+            "Requires concrete, non-tautological regression tests covering happy paths, boundary conditions, and failure modes."
     );
 
     private final String displayName;

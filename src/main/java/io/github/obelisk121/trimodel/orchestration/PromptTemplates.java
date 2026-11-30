@@ -18,6 +18,7 @@ public final class PromptTemplates {
             # complete file content here
             ```
             If editing a single snippet/selection without a known file path, emit a clean fenced code block with the language tag.
+            Do NOT modify, overwrite, or delete files on disk directly — inspect authorized directories read-only and return all proposed code changes in Markdown so the developer can preview and apply them in PyCharm's Diff Viewer.
             Avoid placeholder comments like '# ... rest of code ...' — always write complete, working code.
             """;
 
@@ -94,6 +95,32 @@ public final class PromptTemplates {
                     """).append("\n");
         }
 
+        if (skills.surgicalMinimalDiff) {
+            sb.append("""
+                    [SKILL: SURGICAL BLAST-RADIUS & COMPATIBILITY DISCIPLINE]
+                    - Keep changes minimal, targeted, and cohesive — touch only symbols and files required to solve the task cleanly.
+                    - Preserve backward-compatible public signatures, return contracts, configuration defaults, and surrounding code conventions unless breaking changes were explicitly requested.
+                    - Do NOT introduce unrequested third-party dependencies, cosmetic reformatting of untouched code, or speculative abstractions.
+                    """).append("\n");
+        }
+
+        if (skills.securityThreatGuard) {
+            sb.append("""
+                    [SKILL: SECURITY & SECRET-BOUNDARY HARDENING]
+                    - Audit every untrusted input, file/path operation, command invocation, SQL/template/HTML sink, deserialization path, and HTTP/OAuth call.
+                    - Enforce path-traversal guards, parameterized queries/argument arrays (never shell string interpolation), explicit timeouts, and strict auth/CSRF validation.
+                    - Never hardcode, log, or echo API keys, tokens, credentials, or sensitive user payloads.
+                    """).append("\n");
+        }
+
+        if (skills.regressionTestProof) {
+            sb.append("""
+                    [SKILL: EXECUTABLE REGRESSION & BOUNDARY TEST PROOF]
+                    - Accompany behavioral changes or bug fixes with concrete, deterministic regression tests (not tautological mock-only checks or placeholder assertions).
+                    - Cover at least: (1) nominal contract behavior, (2) boundary/empty/null inputs, and (3) the exact failure or adversarial regression scenario.
+                    """).append("\n");
+        }
+
         return sb.toString().trim();
     }
 
@@ -107,6 +134,52 @@ public final class PromptTemplates {
             sb.append(attachment.formatForPrompt()).append("\n");
         }
         return sb.toString();
+    }
+
+    public static String buildWorkspaceAccessBlock(
+            String workingDirectory,
+            List<String> authorizedDirectories,
+            String workspaceSummaryMarkdown
+    ) {
+        String primary = workingDirectory == null ? "" : workingDirectory.trim();
+        List<String> dirs = authorizedDirectories == null ? List.of() : authorizedDirectories;
+        String summary = workspaceSummaryMarkdown == null ? "" : workspaceSummaryMarkdown.trim();
+        if (primary.isBlank() && dirs.isEmpty() && summary.isBlank()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("## Authorized Workspace Paths\n\n");
+        if (!primary.isBlank()) {
+            sb.append("- **Primary Target Root:** `").append(primary).append("`\n");
+        }
+        if (!dirs.isEmpty()) {
+            sb.append("- **Authorized Directories (Read-Only Access Granted):** ");
+            for (int i = 0; i < dirs.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append("`").append(dirs.get(i)).append("`");
+            }
+            sb.append("\n");
+        }
+        sb.append("- **Inspection & Output Rule:** You are authorized to read, list, and search files inside the path(s) above. ")
+                .append("Do NOT write or edit files on disk directly; emit any proposed file edits using `### FILE: relative/path` ")
+                .append(!primary.isBlank() ? "relative to `" + primary + "`.\n" : "blocks.\n");
+        if (!summary.isBlank()) {
+            sb.append("\n").append(summary).append("\n");
+        }
+        return sb.toString();
+    }
+
+    public static String buildFullContextBlock(
+            List<ContextAttachment> attachments,
+            String workingDirectory,
+            List<String> authorizedDirectories,
+            String workspaceSummaryMarkdown
+    ) {
+        String wsBlock = buildWorkspaceAccessBlock(workingDirectory, authorizedDirectories, workspaceSummaryMarkdown);
+        String attBlock = buildContextBlock(attachments);
+        if (wsBlock.isBlank()) return attBlock;
+        if (attBlock.isBlank()) return wsBlock;
+        return wsBlock + "\n" + attBlock;
     }
 
     public static String architectSystem(String custom) {

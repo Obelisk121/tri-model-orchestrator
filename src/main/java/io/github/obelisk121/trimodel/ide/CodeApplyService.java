@@ -36,17 +36,21 @@ public final class CodeApplyService {
     }
 
     public static void showDiffForChange(Project project, ProposedFileChange change) {
+        showDiffForChange(project, change, null);
+    }
+
+    public static void showDiffForChange(Project project, ProposedFileChange change, VirtualFile targetRootOverride) {
         if (project == null || change == null) return;
         DiffContentFactory factory = DiffContentFactory.getInstance();
 
-        VirtualFile existing = resolveExistingFile(project, change);
+        VirtualFile existing = resolveExistingFile(project, change, targetRootOverride);
         FileType fileType = detectFileType(change, existing);
 
         DiffContent leftContent;
         String leftTitle;
         if (existing != null) {
             leftContent = factory.create(project, existing);
-            leftTitle = "Current: " + IdeContextService.relativePath(project, existing);
+            leftTitle = "Current: " + displayRelativePath(project, existing, targetRootOverride);
         } else {
             Editor activeEditor = FileEditorManager.getInstance(project).getSelectedTextEditor();
             if (!change.hasExplicitPath() && activeEditor != null) {
@@ -97,13 +101,21 @@ public final class CodeApplyService {
     }
 
     public static List<String> applyFileChanges(Project project, List<ProposedFileChange> changes) {
+        return applyFileChanges(project, changes, null);
+    }
+
+    public static List<String> applyFileChanges(
+            Project project,
+            List<ProposedFileChange> changes,
+            VirtualFile targetRootOverride
+    ) {
         List<String> appliedPaths = new ArrayList<>();
         if (project == null || changes == null || changes.isEmpty()) {
             return appliedPaths;
         }
-        VirtualFile baseDir = ProjectUtil.guessProjectDir(project);
+        VirtualFile baseDir = effectiveBaseDir(project, targetRootOverride);
         if (baseDir == null) {
-            notify(project, "Cannot resolve PyCharm project root directory.", NotificationType.ERROR);
+            notify(project, "Cannot resolve target root directory to apply changes.", NotificationType.ERROR);
             return appliedPaths;
         }
 
@@ -170,14 +182,39 @@ public final class CodeApplyService {
     }
 
     public static VirtualFile resolveExistingFile(Project project, ProposedFileChange change) {
+        return resolveExistingFile(project, change, null);
+    }
+
+    public static VirtualFile resolveExistingFile(
+            Project project,
+            ProposedFileChange change,
+            VirtualFile targetRootOverride
+    ) {
         if (project == null || change == null || !change.hasExplicitPath()) {
             return null;
         }
-        VirtualFile baseDir = ProjectUtil.guessProjectDir(project);
+        VirtualFile baseDir = effectiveBaseDir(project, targetRootOverride);
         if (baseDir == null) return null;
         String safe = CodeChangeExtractor.sanitizePath(change.filePath());
         if (safe == null) return null;
         return baseDir.findFileByRelativePath(safe);
+    }
+
+    private static VirtualFile effectiveBaseDir(Project project, VirtualFile targetRootOverride) {
+        if (targetRootOverride != null && targetRootOverride.isValid() && targetRootOverride.isDirectory()) {
+            return targetRootOverride;
+        }
+        return project != null ? ProjectUtil.guessProjectDir(project) : null;
+    }
+
+    private static String displayRelativePath(Project project, VirtualFile file, VirtualFile targetRootOverride) {
+        if (targetRootOverride != null && targetRootOverride.isValid()) {
+            String rel = com.intellij.openapi.vfs.VfsUtilCore.getRelativePath(file, targetRootOverride, '/');
+            if (rel != null && !rel.isBlank()) {
+                return rel;
+            }
+        }
+        return IdeContextService.relativePath(project, file);
     }
 
     private static VirtualFile findOrCreateFile(VirtualFile baseDir, String relativePath) throws IOException {

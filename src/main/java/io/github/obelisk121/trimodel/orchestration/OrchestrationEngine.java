@@ -18,8 +18,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -49,7 +51,10 @@ public final class OrchestrationEngine {
             int maxOutputTokens,
             int timeoutSeconds,
             String customSystemInstructions,
-            AgentSkillConfig agentSkills
+            AgentSkillConfig agentSkills,
+            String workingDirectory,
+            List<String> authorizedDirectories,
+            String workspaceSummaryMarkdown
     ) {
         public RunOptions {
             mode = mode == null ? OrchestrationMode.PIPELINE : mode;
@@ -63,6 +68,40 @@ public final class OrchestrationEngine {
             agentSkills = agentSkills == null
                     ? AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE)
                     : agentSkills.copy();
+            workingDirectory = workingDirectory == null ? "" : workingDirectory.trim();
+            Set<String> dirs = new LinkedHashSet<>();
+            if (!workingDirectory.isBlank()) {
+                dirs.add(workingDirectory);
+            }
+            if (authorizedDirectories != null) {
+                for (String d : authorizedDirectories) {
+                    if (d != null && !d.isBlank()) {
+                        dirs.add(d.trim());
+                    }
+                }
+            }
+            if (workingDirectory.isBlank() && !dirs.isEmpty()) {
+                workingDirectory = dirs.iterator().next();
+            }
+            authorizedDirectories = List.copyOf(dirs);
+            workspaceSummaryMarkdown = workspaceSummaryMarkdown == null ? "" : workspaceSummaryMarkdown;
+        }
+
+        public RunOptions(
+                OrchestrationMode mode,
+                RoleAssignment roles,
+                List<ContextAttachment> attachments,
+                List<ChatMessage> history,
+                int maxReviewRounds,
+                boolean councilCrossCritique,
+                int maxOutputTokens,
+                int timeoutSeconds,
+                String customSystemInstructions,
+                AgentSkillConfig agentSkills
+        ) {
+            this(mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
+                    maxOutputTokens, timeoutSeconds, customSystemInstructions, agentSkills,
+                    "", List.of(), "");
         }
 
         public RunOptions(
@@ -78,7 +117,8 @@ public final class OrchestrationEngine {
         ) {
             this(mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
                     maxOutputTokens, timeoutSeconds, customSystemInstructions,
-                    AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE));
+                    AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE),
+                    "", List.of(), "");
         }
     }
 
@@ -115,7 +155,7 @@ public final class OrchestrationEngine {
         }
 
         List<StageResult> stages = Collections.synchronizedList(new ArrayList<>());
-        String contextBlock = PromptTemplates.buildContextBlock(options.attachments());
+        String contextBlock = fullContextBlock(options);
         String basePromptWithContext = buildBaseUserPrompt(userPrompt, contextBlock);
 
         ExecutorService pool = Executors.newFixedThreadPool(Math.min(3, Math.max(1, clients.size())), r -> {
@@ -238,7 +278,7 @@ public final class OrchestrationEngine {
         // Stage 3: Independent Reviewer (blind peer labels when enabled)
         String coderLabel = peerLabel(s2.provider(), "Prior Agent (Coder)", skills);
         String reviewPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
-                + PromptTemplates.buildContextBlock(options.attachments())
+                + fullContextBlock(options)
                 + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
                 + "\n## Proposed Implementation (" + coderLabel + ")\n"
                 + s2.response().content();
@@ -260,7 +300,7 @@ public final class OrchestrationEngine {
         // Stage 4: Independent Finalizer / Arbiter
         String reviewerLabel = peerLabel(s3.provider(), "Prior Agent (Reviewer)", skills);
         String finalizerPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
-                + PromptTemplates.buildContextBlock(options.attachments())
+                + fullContextBlock(options)
                 + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
                 + "\n## Implementation (" + coderLabel + ")\n" + s2.response().content() + "\n"
                 + (s3.isSuccess() ? "\n## Independent Review (" + reviewerLabel + ")\n" + s3.response().content() : "");
@@ -331,7 +371,7 @@ public final class OrchestrationEngine {
                 String stageId = "loop-r" + currentRound + "-review-" + (idx + 1);
                 String stageName = "Round " + currentRound + ": Independent Review (" + (idx == 0 ? "Correctness" : "Security & Arch") + ")";
                 String reviewInput = "## Developer Request\n" + rawPrompt + "\n\n"
-                        + PromptTemplates.buildContextBlock(options.attachments())
+                        + fullContextBlock(options)
                         + "\n## Implementation Under Review (Round " + currentRound + ")\n" + codeSnapshot;
 
                 reviewFutures.add(CompletableFuture.supplyAsync(() -> runStage(
@@ -382,7 +422,7 @@ public final class OrchestrationEngine {
 
             StringBuilder refinePrompt = new StringBuilder();
             refinePrompt.append("## Developer Request\n").append(rawPrompt).append("\n\n");
-            refinePrompt.append(PromptTemplates.buildContextBlock(options.attachments()));
+            refinePrompt.append(fullContextBlock(options));
             refinePrompt.append("\n## Your Previous Implementation (Round ").append(round).append(")\n")
                     .append(currentCode).append("\n\n");
             refinePrompt.append("## Independent Peer Reviews (Evaluate Each Finding Critically — Accept Valid Fixes, Reject False Positives)\n");
@@ -473,7 +513,7 @@ public final class OrchestrationEngine {
 
                 StringBuilder peerBundle = new StringBuilder();
                 peerBundle.append("## Original Developer Request\n").append(rawPrompt).append("\n\n");
-                peerBundle.append(PromptTemplates.buildContextBlock(options.attachments())).append("\n");
+                peerBundle.append(fullContextBlock(options)).append("\n");
                 peerBundle.append("## Your Initial Proposal (")
                         .append(peerLabel(client.getProviderType(), blindAliases.get(client.getProviderType()), skills))
                         .append(")\n").append(own.response().content()).append("\n\n");
@@ -512,7 +552,7 @@ public final class OrchestrationEngine {
         ModelClient chair = resolveClient(options.roles().getSynthesizer(), "Council Chair", cb);
         StringBuilder synthesisInput = new StringBuilder();
         synthesisInput.append("## Original Developer Request\n").append(rawPrompt).append("\n\n");
-        synthesisInput.append(PromptTemplates.buildContextBlock(options.attachments())).append("\n");
+        synthesisInput.append(fullContextBlock(options)).append("\n");
         synthesisInput.append("## Round 1 Independent Proposals\n");
         for (StageResult prop : proposals.values()) {
             if (prop.isSuccess()) {
@@ -624,7 +664,7 @@ public final class OrchestrationEngine {
         ModelClient synth = resolveClient(options.roles().getSynthesizer(), "Audit Synthesizer", cb);
         StringBuilder synthPrompt = new StringBuilder();
         synthPrompt.append("## Analysis Request\n").append(rawPrompt).append("\n\n");
-        synthPrompt.append(PromptTemplates.buildContextBlock(options.attachments())).append("\n");
+        synthPrompt.append(fullContextBlock(options)).append("\n");
         synthPrompt.append("## Independent Audits to Cross-Verify Against the Source Code\n");
         for (int idx = 0; idx < audits.size(); idx++) {
             StageResult a = audits.get(idx);
@@ -736,7 +776,9 @@ public final class OrchestrationEngine {
                 userPrompt,
                 history,
                 options.maxOutputTokens(),
-                options.timeoutSeconds()
+                options.timeoutSeconds(),
+                options.workingDirectory(),
+                options.authorizedDirectories()
         );
         ModelResponse resp = client.generate(req, cancel);
         String verdict = resp.success() ? parseVerdict(resp.content()) : "";
@@ -837,6 +879,15 @@ public final class OrchestrationEngine {
             found = m.group(1).toUpperCase();
         }
         return found;
+    }
+
+    private static String fullContextBlock(RunOptions options) {
+        return PromptTemplates.buildFullContextBlock(
+                options.attachments(),
+                options.workingDirectory(),
+                options.authorizedDirectories(),
+                options.workspaceSummaryMarkdown()
+        );
     }
 
     private static String buildBaseUserPrompt(String userPrompt, String contextBlock) {

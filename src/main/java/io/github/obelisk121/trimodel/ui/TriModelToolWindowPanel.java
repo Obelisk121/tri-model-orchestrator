@@ -6,11 +6,11 @@ import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.ProjectUtil;
 import com.intellij.openapi.ui.ComboBox;
+import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.ui.JBColor;
 import com.intellij.ui.JBSplitter;
@@ -26,6 +26,7 @@ import io.github.obelisk121.trimodel.auth.OAuthSessionStore;
 import io.github.obelisk121.trimodel.ide.CodeApplyService;
 import io.github.obelisk121.trimodel.ide.IdeContextService;
 import io.github.obelisk121.trimodel.ide.TriModelProjectService;
+import io.github.obelisk121.trimodel.ide.WorkspacePathService;
 import io.github.obelisk121.trimodel.model.AgentSkill;
 import io.github.obelisk121.trimodel.model.AgentSkillConfig;
 import io.github.obelisk121.trimodel.model.ConnectionMode;
@@ -38,6 +39,7 @@ import io.github.obelisk121.trimodel.model.ProposedFileChange;
 import io.github.obelisk121.trimodel.model.RoleAssignment;
 import io.github.obelisk121.trimodel.model.StageResult;
 import io.github.obelisk121.trimodel.orchestration.OrchestrationEngine;
+import io.github.obelisk121.trimodel.provider.CliModelClient;
 import io.github.obelisk121.trimodel.provider.EnvironmentAutoDetector;
 import io.github.obelisk121.trimodel.provider.ModelClient;
 import io.github.obelisk121.trimodel.provider.ModelClientFactory;
@@ -69,11 +71,16 @@ import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -118,10 +125,11 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     private final JButton copyMarkdownBtn = new JButton("Copy Output", AllIcons.Actions.Copy);
 
     // Context & prompt input
+    private final JBCheckBox authorizeProjectCheck = new JBCheckBox("Project Path", true);
     private final JBCheckBox includeActiveFileCheck = new JBCheckBox("Active File", true);
     private final JBCheckBox selectionOnlyCheck = new JBCheckBox("Selection Only", false);
     private final JBCheckBox includeDiagnosticsCheck = new JBCheckBox("IDE Problems", true);
-    private final JBLabel attachedFilesLabel = new JBLabel("No extra files attached");
+    private final JBLabel attachedFilesLabel = new JBLabel("No extra files/folders");
     private final JBTextArea promptArea = new JBTextArea(4, 40);
     private final JButton runBtn = new JButton("Run Orchestration", AllIcons.Actions.Execute);
     private final JButton stopBtn = new JButton("Stop", AllIcons.Actions.Suspend);
@@ -129,6 +137,9 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
 
     // Live state
     private final Map<String, VirtualFile> attachedProjectFiles = new LinkedHashMap<>();
+    private final Map<String, VirtualFile> attachedDirectories = new LinkedHashMap<>();
+    private final Set<String> sessionApprovedDirs = new LinkedHashSet<>();
+    private volatile VirtualFile lastRunTargetRoot = null;
     private final List<StageResult> liveStages = new ArrayList<>();
     private final StringBuilder liveTimelineNotes = new StringBuilder();
     private List<ProposedFileChange> currentChanges = List.of();
@@ -352,15 +363,24 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         topContext.setLayout(new BoxLayout(topContext, BoxLayout.Y_AXIS));
 
         JPanel ctxRow = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 2));
+        VirtualFile projDir = ProjectUtil.guessProjectDir(project);
+        authorizeProjectCheck.setToolTipText(projDir != null
+                ? "Authorize models to read and analyze current PyCharm project directory (" + projDir.getPath() + ")"
+                : "Authorize models to read and analyze the current PyCharm project directory");
+        ctxRow.add(authorizeProjectCheck);
         ctxRow.add(includeActiveFileCheck);
         ctxRow.add(selectionOnlyCheck);
         ctxRow.add(includeDiagnosticsCheck);
 
-        JButton addFilesBtn = new JButton("+ Add Files", AllIcons.Actions.AddFile);
+        JButton addFilesBtn = new JButton("+ Add Files / Folders", AllIcons.Actions.AddFile);
+        addFilesBtn.setToolTipText("Attach and authorize files or folders (inside or outside the current project)");
         addFilesBtn.addActionListener(e -> chooseProjectFiles());
         JButton clearFilesBtn = new JButton("Clear");
+        clearFilesBtn.setToolTipText("Clear extra attached files, folders, and session-approved external paths");
         clearFilesBtn.addActionListener(e -> {
             attachedProjectFiles.clear();
+            attachedDirectories.clear();
+            sessionApprovedDirs.clear();
             updateAttachedFilesLabel();
         });
         attachedFilesLabel.setForeground(JBColor.GRAY);
@@ -488,14 +508,14 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         diffBtn.addActionListener(e -> {
             ProposedFileChange selected = getSelectedChange();
             if (selected != null) {
-                CodeApplyService.showDiffForChange(project, selected);
+                CodeApplyService.showDiffForChange(project, selected, lastRunTargetRoot);
             }
         });
 
         applySelectedBtn.addActionListener(e -> {
             ProposedFileChange selected = getSelectedChange();
             if (selected != null) {
-                CodeApplyService.applyFileChanges(project, List.of(selected));
+                CodeApplyService.applyFileChanges(project, List.of(selected), lastRunTargetRoot);
             }
         });
 
@@ -508,11 +528,11 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
 
         applyAllBtn.addActionListener(e -> {
             if (currentChanges.isEmpty()) return;
-            ApplyChangesDialog dialog = new ApplyChangesDialog(project, currentChanges);
+            ApplyChangesDialog dialog = new ApplyChangesDialog(project, currentChanges, lastRunTargetRoot);
             if (dialog.showAndGet()) {
                 List<ProposedFileChange> chosen = dialog.getSelectedChanges();
                 if (!chosen.isEmpty()) {
-                    CodeApplyService.applyFileChanges(project, chosen);
+                    CodeApplyService.applyFileChanges(project, chosen, lastRunTargetRoot);
                 }
             }
         });
@@ -540,10 +560,32 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
             boolean includeDiagnostics,
             boolean autoRun
     ) {
+        applyQuickActionPreset(mode, prompt, selectionOnly, includeDiagnostics, null, autoRun);
+    }
+
+    public void applyQuickActionPreset(
+            OrchestrationMode mode,
+            String prompt,
+            boolean selectionOnly,
+            boolean includeDiagnostics,
+            VirtualFile[] selectedFiles,
+            boolean autoRun
+    ) {
         if (mode != null) {
             modeCombo.setSelectedItem(mode);
         }
-        includeActiveFileCheck.setSelected(true);
+        if (selectedFiles != null && selectedFiles.length > 0) {
+            attachedProjectFiles.clear();
+            attachedDirectories.clear();
+            for (VirtualFile vf : selectedFiles) {
+                registerChosenVirtualFile(vf);
+            }
+            updateAttachedFilesLabel();
+            // When launched on explicit Project View selection, focus on those selected targets
+            includeActiveFileCheck.setSelected(false);
+        } else {
+            includeActiveFileCheck.setSelected(true);
+        }
         selectionOnlyCheck.setSelected(selectionOnly);
         includeDiagnosticsCheck.setSelected(includeDiagnostics);
         if (prompt != null && !prompt.isBlank()) {
@@ -575,30 +617,128 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
             return;
         }
 
-        // Gather IDE context on EDT before launching background orchestration
-        List<ContextAttachment> attachments = collectAttachments();
         OrchestrationMode mode = (OrchestrationMode) modeCombo.getSelectedItem();
-        RoleAssignment roles = getSelectedRoles();
+        if (mode == null) {
+            mode = OrchestrationMode.PIPELINE;
+        }
 
+        VirtualFile projectBaseDir = ProjectUtil.guessProjectDir(project);
+        String projectRootPath = projectBaseDir != null
+                ? WorkspacePathService.canonicalizePath(projectBaseDir.getPath()) : "";
+
+        Set<String> currentlyAuthorizedDirs = new LinkedHashSet<>();
+        if (authorizeProjectCheck.isSelected() && !projectRootPath.isBlank()) {
+            currentlyAuthorizedDirs.add(projectRootPath);
+        }
+        for (VirtualFile dirVf : attachedDirectories.values()) {
+            if (dirVf != null && dirVf.isValid() && dirVf.isDirectory()) {
+                currentlyAuthorizedDirs.add(WorkspacePathService.canonicalizePath(dirVf.getPath()));
+            }
+        }
+        for (VirtualFile fileVf : attachedProjectFiles.values()) {
+            if (fileVf != null && fileVf.isValid()) {
+                Path wsRoot = WorkspacePathService.resolveEnclosingWorkspaceRoot(
+                        Path.of(fileVf.getPath()), System.getProperty("user.home", ""));
+                if (wsRoot != null) {
+                    currentlyAuthorizedDirs.add(WorkspacePathService.canonicalizePath(wsRoot));
+                }
+            }
+        }
+        currentlyAuthorizedDirs.addAll(sessionApprovedDirs);
+
+        // Detect any local paths mentioned in the prompt (e.g., "/opt/repo/waypost") that are not yet authorized
+        List<WorkspacePathService.DetectedPathTarget> promptTargets = WorkspacePathService.detectPromptPaths(prompt);
+        List<WorkspacePathService.DetectedPathTarget> unapprovedTargets = promptTargets.stream()
+                .filter(t -> !WorkspacePathService.isPathCoveredBy(t.canonicalPath(), currentlyAuthorizedDirs))
+                .toList();
+
+        ContextAttachment previewActiveEditor = includeActiveFileCheck.isSelected()
+                ? IdeContextService.captureActiveEditor(project, selectionOnlyCheck.isSelected(), includeDiagnosticsCheck.isSelected())
+                : null;
+        boolean hasInlineSelection = previewActiveEditor != null || !attachedProjectFiles.isEmpty() || !attachedDirectories.isEmpty();
+        boolean needsTargetForAuditOrFix = (mode == OrchestrationMode.DEEP_ANALYSIS || mode == OrchestrationMode.ITERATIVE_LOOP)
+                && currentlyAuthorizedDirs.isEmpty()
+                && promptTargets.isEmpty()
+                && !hasInlineSelection;
+
+        List<WorkspacePathService.DetectedPathTarget> newlyApprovedTargets = new ArrayList<>();
+        boolean skipUnrelatedActiveEditor = false;
+
+        if (!unapprovedTargets.isEmpty() || needsTargetForAuditOrFix) {
+            boolean unrelatedEditor = previewActiveEditor != null && !unapprovedTargets.isEmpty();
+            PathApprovalDialog approvalDialog = new PathApprovalDialog(
+                    project,
+                    mode.getDisplayName(),
+                    unapprovedTargets,
+                    projectRootPath,
+                    unrelatedEditor
+            );
+            if (!approvalDialog.showAndGet()) {
+                statusLabel.setText("Run cancelled — path authorization declined.");
+                return;
+            }
+            newlyApprovedTargets.addAll(approvalDialog.getApprovedTargets());
+            List<String> newlyApprovedDirs = approvalDialog.getApprovedWorkspaceDirectories();
+            currentlyAuthorizedDirs.addAll(newlyApprovedDirs);
+            if (approvalDialog.isRememberForSession()) {
+                sessionApprovedDirs.addAll(newlyApprovedDirs);
+                updateAttachedFilesLabel();
+            }
+            skipUnrelatedActiveEditor = approvalDialog.isSkipUnrelatedActiveEditor();
+        }
+
+        // Collect all authorized prompt targets (both previously session-approved and newly approved)
+        List<WorkspacePathService.DetectedPathTarget> activePromptTargets = new ArrayList<>();
+        for (WorkspacePathService.DetectedPathTarget t : promptTargets) {
+            if (WorkspacePathService.isPathCoveredBy(t.canonicalPath(), currentlyAuthorizedDirs)) {
+                activePromptTargets.add(t);
+            }
+        }
+        for (WorkspacePathService.DetectedPathTarget t : newlyApprovedTargets) {
+            boolean exists = activePromptTargets.stream().anyMatch(x -> x.canonicalPath().equals(t.canonicalPath()));
+            if (!exists) {
+                activePromptTargets.add(t);
+            }
+        }
+
+        // Determine primary target workspace directory (prefer explicit prompt/attached target over open IDE project)
+        String primaryWorkingDir = resolvePrimaryWorkingDirectory(
+                activePromptTargets, attachedDirectories, projectRootPath, currentlyAuthorizedDirs);
+
+        Set<String> orderedAuthorizedDirs = new LinkedHashSet<>();
+        if (!primaryWorkingDir.isBlank()) {
+            orderedAuthorizedDirs.add(primaryWorkingDir);
+        }
+        orderedAuthorizedDirs.addAll(currentlyAuthorizedDirs);
+        List<String> authorizedDirList = List.copyOf(orderedAuthorizedDirs);
+
+        this.lastRunTargetRoot = resolveTargetRootVirtualFile(primaryWorkingDir, projectBaseDir);
+
+        // Gather IDE editor & VirtualFile attachments on EDT before launching background worker
+        List<ContextAttachment> edtAttachments = collectAttachments(!skipUnrelatedActiveEditor, previewActiveEditor);
+        List<String> snapshotDirPaths = collectDirectoriesNeedingSnapshot(
+                activePromptTargets, attachedDirectories, edtAttachments, primaryWorkingDir, clients);
+
+        OrchestrationMode selectedMode = mode;
+        RoleAssignment roles = getSelectedRoles();
         AgentSkillConfig activeSkills = settings.getAgentSkills();
-        OrchestrationEngine.RunOptions options = new OrchestrationEngine.RunOptions(
-                mode,
-                roles,
-                attachments,
-                projectService.getHistorySnapshot(),
-                settings.getMaxReviewRounds(),
-                settings.isCouncilCrossCritique(),
-                settings.getMaxOutputTokens(),
-                settings.getRequestTimeoutSeconds(),
-                settings.getCustomSystemInstructions(),
-                activeSkills
-        );
+        List<io.github.obelisk121.trimodel.model.ChatMessage> historySnapshot = projectService.getHistorySnapshot();
+        int maxRounds = settings.getMaxReviewRounds();
+        boolean crossCritique = settings.isCouncilCrossCritique();
+        int maxTokens = settings.getMaxOutputTokens();
+        int timeoutSec = settings.getRequestTimeoutSeconds();
+        String customInstructions = settings.getCustomSystemInstructions();
 
         // Reset live UI state
         isRunning = true;
         cancelFlag = new AtomicBoolean(false);
         liveStages.clear();
         liveTimelineNotes.setLength(0);
+        if (!authorizedDirList.isEmpty()) {
+            liveTimelineNotes.append("- **Authorized Workspace Path(s):** ")
+                    .append(String.join(", ", authorizedDirList.stream().map(d -> "`" + d + "`").toList()))
+                    .append("\n");
+        }
         currentChanges = List.of();
         lastFinalMarkdown = "";
         updateCodeChangesUI(List.of());
@@ -609,18 +749,24 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         progressBar.setIndeterminate(true);
         progressBar.setVisible(true);
         metricsLabel.setText("");
-        statusLabel.setText("Starting " + mode.getDisplayName() + " (" + clients.size() + " model(s) active)...");
+        statusLabel.setText("Starting " + selectedMode.getDisplayName() + " (" + clients.size() + " model(s) active)...");
 
         String skillList = activeSkills.enabledSkills().isEmpty()
                 ? "Standard"
                 : activeSkills.enabledSkills().stream().map(AgentSkill::getDisplayName).reduce((a, b) -> a + ", " + b).orElse("Standard");
-        String runningBanner = "# Running " + mode.getDisplayName() + "\n\n"
+        String workspaceNote = authorizedDirList.isEmpty()
+                ? "None (prompt/inline snippets only)"
+                : String.join(", ", authorizedDirList.stream().map(d -> "`" + d + "`").toList());
+        String runningBanner = "# Running " + selectedMode.getDisplayName() + "\n\n"
                 + "**Active Models:** " + formatProviderList(clients) + "\n\n"
                 + "**Agent Skills:** " + activeSkills.detectPreset().getDisplayName() + " (" + skillList + ")\n\n"
-                + "**Attached Context:** " + (attachments.isEmpty() ? "None" : attachments.size() + " file(s)") + "\n\n"
+                + "**Authorized Workspace:** " + workspaceNote + "\n\n"
+                + "**Attached Context:** " + (edtAttachments.isEmpty() && snapshotDirPaths.isEmpty()
+                ? "Authorized CLI directory access" : (edtAttachments.size() + " inline file(s)"
+                + (snapshotDirPaths.isEmpty() ? "" : " + directory snapshot"))) + "\n\n"
                 + "*Live progress is updating in the **Timeline** tab...*";
         setHtml(finalOutputPane, runningBanner);
-        setHtml(timelinePane, "# Orchestration Timeline\n\n*Executing stages...*");
+        renderLiveTimeline();
         for (ModelProviderType t : ModelProviderType.values()) {
             setHtml(providerPanes.get(t), clients.containsKey(t)
                     ? "### " + t.getFullName() + "\n\n*Waiting for stage output...*"
@@ -678,8 +824,69 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
             }
         };
 
-        ApplicationManager.getApplication().executeOnPooledThread(() ->
-                engine.execute(prompt, options, listener, cancelFlag::get));
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            List<ContextAttachment> allAttachments = new ArrayList<>(edtAttachments);
+            StringBuilder workspaceTrees = new StringBuilder();
+            Path primaryPath = primaryWorkingDir.isBlank() ? null : Path.of(primaryWorkingDir);
+
+            // Attach any specific files explicitly referenced in the prompt and approved by the user
+            for (WorkspacePathService.DetectedPathTarget t : activePromptTargets) {
+                if (!t.isDirectory()) {
+                    ContextAttachment fileAtt = WorkspacePathService.readLocalFileAttachment(
+                            Path.of(t.canonicalPath()), primaryPath, 120_000);
+                    if (fileAtt != null && allAttachments.stream().noneMatch(a -> a.relativePath().equals(fileAtt.relativePath()))) {
+                        allAttachments.add(fileAtt);
+                    }
+                }
+            }
+
+            boolean anyNonCliProvider = clients.values().stream().anyMatch(c -> !(c instanceof CliModelClient));
+            int remainingFiles = WorkspacePathService.DEFAULT_MAX_SNAPSHOT_FILES;
+            int remainingChars = WorkspacePathService.DEFAULT_MAX_SNAPSHOT_TOTAL_CHARS;
+
+            for (String snapDir : snapshotDirPaths) {
+                if (cancelFlag.get() || remainingChars <= 0) break;
+                Path dirNio = Path.of(snapDir);
+                if (!Files.isDirectory(dirNio)) continue;
+                boolean attachSourceFiles = anyNonCliProvider || allAttachments.isEmpty()
+                        || attachedDirectories.values().stream().anyMatch(vf ->
+                        vf != null && WorkspacePathService.canonicalizePath(vf.getPath()).equals(snapDir));
+                WorkspacePathService.DirectorySnapshot snap = WorkspacePathService.collectDirectorySnapshot(
+                        dirNio,
+                        attachSourceFiles ? Math.max(1, remainingFiles) : 1,
+                        attachSourceFiles ? remainingChars : 4_000
+                );
+                if (!snap.treeMarkdown().isBlank()) {
+                    workspaceTrees.append(snap.treeMarkdown()).append("\n");
+                }
+                if (attachSourceFiles) {
+                    for (ContextAttachment att : snap.attachments()) {
+                        if (allAttachments.stream().noneMatch(a -> a.relativePath().equals(att.relativePath()))) {
+                            allAttachments.add(att);
+                            remainingFiles--;
+                            remainingChars -= att.content().length();
+                        }
+                    }
+                }
+            }
+
+            OrchestrationEngine.RunOptions options = new OrchestrationEngine.RunOptions(
+                    selectedMode,
+                    roles,
+                    allAttachments,
+                    historySnapshot,
+                    maxRounds,
+                    crossCritique,
+                    maxTokens,
+                    timeoutSec,
+                    customInstructions,
+                    activeSkills,
+                    primaryWorkingDir,
+                    authorizedDirList,
+                    workspaceTrees.toString().trim()
+            );
+            engine.execute(prompt, options, listener, cancelFlag::get);
+        });
     }
 
     private void finishRun(String prompt, OrchestrationResult result) {
@@ -820,13 +1027,14 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
         return currentChanges.get(idx);
     }
 
-    private List<ContextAttachment> collectAttachments() {
+    private List<ContextAttachment> collectAttachments(boolean allowActiveEditor, ContextAttachment preCapturedActive) {
         List<ContextAttachment> list = new ArrayList<>();
         boolean includeDiags = includeDiagnosticsCheck.isSelected();
 
-        if (includeActiveFileCheck.isSelected()) {
-            ContextAttachment active = IdeContextService.captureActiveEditor(
-                    project, selectionOnlyCheck.isSelected(), includeDiags);
+        if (allowActiveEditor && includeActiveFileCheck.isSelected()) {
+            ContextAttachment active = preCapturedActive != null
+                    ? preCapturedActive
+                    : IdeContextService.captureActiveEditor(project, selectionOnlyCheck.isSelected(), includeDiags);
             if (active != null) {
                 list.add(active);
             }
@@ -845,37 +1053,123 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
     }
 
     private void chooseProjectFiles() {
-        FileChooserDescriptor descriptor = FileChooserDescriptorFactory.createMultipleFilesNoJarsDescriptor();
-        descriptor.setTitle("Attach Project Files to Tri-Model Context");
+        FileChooserDescriptor descriptor = new FileChooserDescriptor(true, true, false, false, false, true);
+        descriptor.setTitle("Attach & Authorize Files or Folders for Tri-Model Analysis");
         VirtualFile baseDir = ProjectUtil.guessProjectDir(project);
         VirtualFile[] chosen = FileChooser.chooseFiles(descriptor, project, baseDir);
         for (VirtualFile vf : chosen) {
-            if (vf != null && !vf.isDirectory()) {
-                attachedProjectFiles.put(vf.getPath(), vf);
-            }
+            registerChosenVirtualFile(vf);
         }
         updateAttachedFilesLabel();
     }
 
-    private void updateAttachedFilesLabel() {
-        if (attachedProjectFiles.isEmpty()) {
-            attachedFilesLabel.setText("No extra files attached");
+    private void registerChosenVirtualFile(VirtualFile vf) {
+        if (vf == null || !vf.isValid()) return;
+        if (vf.isDirectory()) {
+            attachedDirectories.put(vf.getPath(), vf);
         } else {
-            List<String> names = attachedProjectFiles.values().stream()
-                    .map(VirtualFile::getName)
-                    .limit(3)
-                    .toList();
-            String extra = attachedProjectFiles.size() > 3 ? " +" + (attachedProjectFiles.size() - 3) + " more" : "";
-            attachedFilesLabel.setText("Attached: " + String.join(", ", names) + extra);
+            attachedProjectFiles.put(vf.getPath(), vf);
         }
+    }
+
+    private void updateAttachedFilesLabel() {
+        List<String> labels = new ArrayList<>();
+        for (VirtualFile dir : attachedDirectories.values()) {
+            labels.add(dir.getName() + "/");
+        }
+        for (VirtualFile file : attachedProjectFiles.values()) {
+            labels.add(file.getName());
+        }
+        for (String extDir : sessionApprovedDirs) {
+            String baseName = new File(extDir).getName();
+            String tag = (baseName.isEmpty() ? extDir : baseName) + "/ (authorized)";
+            if (!labels.contains(tag) && !labels.contains(baseName + "/")) {
+                labels.add(tag);
+            }
+        }
+        if (labels.isEmpty()) {
+            attachedFilesLabel.setText("No extra files/folders");
+            attachedFilesLabel.setToolTipText(null);
+        } else {
+            List<String> head = labels.stream().limit(3).toList();
+            String extra = labels.size() > 3 ? " +" + (labels.size() - 3) + " more" : "";
+            attachedFilesLabel.setText("Attached: " + String.join(", ", head) + extra);
+            attachedFilesLabel.setToolTipText(String.join(", ", labels));
+        }
+    }
+
+    private static String resolvePrimaryWorkingDirectory(
+            List<WorkspacePathService.DetectedPathTarget> activePromptTargets,
+            Map<String, VirtualFile> attachedDirs,
+            String projectRootPath,
+            Set<String> currentlyAuthorizedDirs
+    ) {
+        for (WorkspacePathService.DetectedPathTarget t : activePromptTargets) {
+            if (t.workspaceDirectory() != null && !t.workspaceDirectory().isBlank()) {
+                return t.workspaceDirectory();
+            }
+        }
+        for (VirtualFile vf : attachedDirs.values()) {
+            if (vf != null && vf.isValid() && vf.isDirectory()) {
+                String dirPath = WorkspacePathService.canonicalizePath(vf.getPath());
+                if (!projectRootPath.isBlank() && WorkspacePathService.isPathCoveredBy(dirPath, List.of(projectRootPath))) {
+                    return projectRootPath;
+                }
+                return dirPath;
+            }
+        }
+        if (!projectRootPath.isBlank() && currentlyAuthorizedDirs.contains(projectRootPath)) {
+            return projectRootPath;
+        }
+        return currentlyAuthorizedDirs.isEmpty() ? "" : currentlyAuthorizedDirs.iterator().next();
+    }
+
+    private static List<String> collectDirectoriesNeedingSnapshot(
+            List<WorkspacePathService.DetectedPathTarget> activePromptTargets,
+            Map<String, VirtualFile> attachedDirs,
+            List<ContextAttachment> edtAttachments,
+            String primaryWorkingDir,
+            Map<ModelProviderType, ModelClient> clients
+    ) {
+        Set<String> dirs = new LinkedHashSet<>();
+        for (WorkspacePathService.DetectedPathTarget t : activePromptTargets) {
+            if (t.isDirectory()) {
+                dirs.add(t.canonicalPath());
+            }
+        }
+        for (VirtualFile vf : attachedDirs.values()) {
+            if (vf != null && vf.isValid() && vf.isDirectory()) {
+                dirs.add(WorkspacePathService.canonicalizePath(vf.getPath()));
+            }
+        }
+        boolean anyNonCli = clients.values().stream().anyMatch(c -> !(c instanceof CliModelClient));
+        if (dirs.isEmpty() && !primaryWorkingDir.isBlank() && (edtAttachments.isEmpty() || anyNonCli)) {
+            if (edtAttachments.isEmpty()) {
+                dirs.add(primaryWorkingDir);
+            }
+        }
+        return new ArrayList<>(dirs);
+    }
+
+    private static VirtualFile resolveTargetRootVirtualFile(String primaryWorkingDir, VirtualFile fallbackProjectDir) {
+        if (primaryWorkingDir != null && !primaryWorkingDir.isBlank()) {
+            VirtualFile vf = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(new File(primaryWorkingDir));
+            if (vf != null && vf.isDirectory()) {
+                return vf;
+            }
+        }
+        return fallbackProjectDir;
     }
 
     private void resetSession() {
         projectService.clearHistory();
+        sessionApprovedDirs.clear();
+        lastRunTargetRoot = null;
         liveStages.clear();
         liveTimelineNotes.setLength(0);
         lastFinalMarkdown = "";
         updateCodeChangesUI(List.of());
+        updateAttachedFilesLabel();
         copyMarkdownBtn.setEnabled(false);
         metricsLabel.setText("");
         updateHistoryLabel();

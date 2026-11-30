@@ -16,7 +16,11 @@ public class AgentSkillConfig {
         ),
         STRICT_ADVERSARIAL(
                 "Strict Adversarial (Devil's Advocate)",
-                "Maximum rigor: all independent skills PLUS mandatory breaking-case construction and counter-designs."
+                "All independent verification skills PLUS mandatory breaking-case construction and counter-designs."
+        ),
+        PRODUCTION_HARDENED(
+                "Production Hardened (Full 8-Skill Suite)",
+                "Maximum production rigor: independent audit, Devil's Advocate, surgical blast-radius guard, security hardening, and regression test proof."
         ),
         BALANCED(
                 "Balanced (Lighter)",
@@ -54,6 +58,9 @@ public class AgentSkillConfig {
     public boolean detailPrecision = true;
     public boolean anonymizedBlindReview = true;
     public boolean devilsAdvocate = false;
+    public boolean surgicalMinimalDiff = false;
+    public boolean securityThreatGuard = false;
+    public boolean regressionTestProof = false;
 
     public AgentSkillConfig() {
     }
@@ -66,30 +73,53 @@ public class AgentSkillConfig {
             cfg.detailPrecision = true;
             cfg.anonymizedBlindReview = true;
             cfg.devilsAdvocate = false;
+            cfg.surgicalMinimalDiff = false;
+            cfg.securityThreatGuard = false;
+            cfg.regressionTestProof = false;
         } else if (preset == Preset.STRICT_ADVERSARIAL) {
             cfg.noBlindAgreement = true;
             cfg.topicByTopicAudit = true;
             cfg.detailPrecision = true;
             cfg.anonymizedBlindReview = true;
             cfg.devilsAdvocate = true;
+            cfg.surgicalMinimalDiff = false;
+            cfg.securityThreatGuard = false;
+            cfg.regressionTestProof = false;
+        } else if (preset == Preset.PRODUCTION_HARDENED) {
+            cfg.noBlindAgreement = true;
+            cfg.topicByTopicAudit = true;
+            cfg.detailPrecision = true;
+            cfg.anonymizedBlindReview = true;
+            cfg.devilsAdvocate = true;
+            cfg.surgicalMinimalDiff = true;
+            cfg.securityThreatGuard = true;
+            cfg.regressionTestProof = true;
         } else if (preset == Preset.BALANCED) {
             cfg.noBlindAgreement = false;
             cfg.topicByTopicAudit = false;
             cfg.detailPrecision = true;
             cfg.anonymizedBlindReview = false;
             cfg.devilsAdvocate = false;
+            cfg.surgicalMinimalDiff = false;
+            cfg.securityThreatGuard = false;
+            cfg.regressionTestProof = false;
         }
         return cfg;
     }
 
     public Preset detectPreset() {
-        if (noBlindAgreement && topicByTopicAudit && detailPrecision && anonymizedBlindReview && !devilsAdvocate) {
+        boolean noExtraSkills = !surgicalMinimalDiff && !securityThreatGuard && !regressionTestProof;
+        if (noBlindAgreement && topicByTopicAudit && detailPrecision && anonymizedBlindReview && !devilsAdvocate && noExtraSkills) {
             return Preset.INDEPENDENT_PRECISE;
         }
-        if (noBlindAgreement && topicByTopicAudit && detailPrecision && anonymizedBlindReview && devilsAdvocate) {
+        if (noBlindAgreement && topicByTopicAudit && detailPrecision && anonymizedBlindReview && devilsAdvocate && noExtraSkills) {
             return Preset.STRICT_ADVERSARIAL;
         }
-        if (!noBlindAgreement && !topicByTopicAudit && detailPrecision && !anonymizedBlindReview && !devilsAdvocate) {
+        if (noBlindAgreement && topicByTopicAudit && detailPrecision && anonymizedBlindReview
+                && devilsAdvocate && surgicalMinimalDiff && securityThreatGuard && regressionTestProof) {
+            return Preset.PRODUCTION_HARDENED;
+        }
+        if (!noBlindAgreement && !topicByTopicAudit && detailPrecision && !anonymizedBlindReview && !devilsAdvocate && noExtraSkills) {
             return Preset.BALANCED;
         }
         return Preset.CUSTOM;
@@ -103,6 +133,9 @@ public class AgentSkillConfig {
             case DETAIL_PRECISION -> detailPrecision;
             case ANONYMIZED_BLIND_REVIEW -> anonymizedBlindReview;
             case DEVILS_ADVOCATE -> devilsAdvocate;
+            case SURGICAL_MINIMAL_DIFF -> surgicalMinimalDiff;
+            case SECURITY_THREAT_GUARD -> securityThreatGuard;
+            case REGRESSION_TEST_PROOF -> regressionTestProof;
         };
     }
 
@@ -123,6 +156,9 @@ public class AgentSkillConfig {
         c.detailPrecision = this.detailPrecision;
         c.anonymizedBlindReview = this.anonymizedBlindReview;
         c.devilsAdvocate = this.devilsAdvocate;
+        c.surgicalMinimalDiff = this.surgicalMinimalDiff;
+        c.securityThreatGuard = this.securityThreatGuard;
+        c.regressionTestProof = this.regressionTestProof;
         return c;
     }
 
@@ -134,11 +170,23 @@ public class AgentSkillConfig {
                 && topicByTopicAudit == that.topicByTopicAudit
                 && detailPrecision == that.detailPrecision
                 && anonymizedBlindReview == that.anonymizedBlindReview
-                && devilsAdvocate == that.devilsAdvocate;
+                && devilsAdvocate == that.devilsAdvocate
+                && surgicalMinimalDiff == that.surgicalMinimalDiff
+                && securityThreatGuard == that.securityThreatGuard
+                && regressionTestProof == that.regressionTestProof;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(noBlindAgreement, topicByTopicAudit, detailPrecision, anonymizedBlindReview, devilsAdvocate);
+        return Objects.hash(
+                noBlindAgreement,
+                topicByTopicAudit,
+                detailPrecision,
+                anonymizedBlindReview,
+                devilsAdvocate,
+                surgicalMinimalDiff,
+                securityThreatGuard,
+                regressionTestProof
+        );
     }
 }

@@ -27,12 +27,18 @@ public final class ApplyChangesDialog extends DialogWrapper {
 
     private final Project project;
     private final List<ProposedFileChange> changes;
+    private final VirtualFile targetRootOverride;
     private final List<JBCheckBox> checkboxes = new ArrayList<>();
 
     public ApplyChangesDialog(Project project, List<ProposedFileChange> changes) {
+        this(project, changes, null);
+    }
+
+    public ApplyChangesDialog(Project project, List<ProposedFileChange> changes, VirtualFile targetRootOverride) {
         super(project, true);
         this.project = project;
         this.changes = changes;
+        this.targetRootOverride = targetRootOverride;
         setTitle("Apply Tri-Model AI Code Changes");
         setOKButtonText("Apply Selected Changes");
         init();
@@ -61,7 +67,7 @@ public final class ApplyChangesDialog extends DialogWrapper {
             if (!change.hasExplicitPath()) {
                 statusTag = "[ACTIVE EDITOR]";
             } else {
-                VirtualFile existing = CodeApplyService.resolveExistingFile(project, change);
+                VirtualFile existing = CodeApplyService.resolveExistingFile(project, change, targetRootOverride);
                 statusTag = existing != null ? "[UPDATE]" : "[NEW FILE]";
             }
 
@@ -70,7 +76,7 @@ public final class ApplyChangesDialog extends DialogWrapper {
             checkboxes.add(cb);
 
             JButton diffBtn = new JButton("Preview Diff");
-            diffBtn.addActionListener(e -> CodeApplyService.showDiffForChange(project, change));
+            diffBtn.addActionListener(e -> CodeApplyService.showDiffForChange(project, change, targetRootOverride));
 
             row.add(cb, BorderLayout.CENTER);
             row.add(diffBtn, BorderLayout.EAST);

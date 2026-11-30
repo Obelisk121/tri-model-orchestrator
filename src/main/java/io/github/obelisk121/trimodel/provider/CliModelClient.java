@@ -40,6 +40,9 @@ import java.util.regex.Pattern;
 public final class CliModelClient implements ModelClient {
     private static final Pattern URL_PATTERN = Pattern.compile("https://[^\\s\"'<>\\])]+");
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[;?\\d]*[ -/]*[@-~]|\\u001B\\][^\\u0007]*\\u0007");
+    public static final String CLAUDE_READONLY_ALLOWED_TOOLS =
+            "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
+    public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
 
     public enum AuthState {
         NOT_INSTALLED,
@@ -119,8 +122,11 @@ public final class CliModelClient implements ModelClient {
         List<String> command = new ArrayList<>();
         command.add(resolvedExe);
 
+        List<String> validAuthorizedDirs = resolveExistingDirectories(request.authorizedDirectories());
+        File effectiveWorkDir = resolveWorkingDirectory(request.workingDirectory(), validAuthorizedDirs);
+
         List<String> parsedArgs = normalizeArgsForExecution(
-                providerType, executable, tokenizeArgs(argsTemplate), selectedModelId);
+                providerType, executable, tokenizeArgs(argsTemplate), selectedModelId, validAuthorizedDirs);
         boolean promptInjectedViaArg = false;
         for (String token : parsedArgs) {
             if (token.contains("{prompt}")) {
@@ -132,9 +138,8 @@ public final class CliModelClient implements ModelClient {
         }
 
         ProcessBuilder pb = new ProcessBuilder(command);
-        String userHome = System.getProperty("user.home", "");
-        if (!userHome.isBlank() && new File(userHome).isDirectory()) {
-            pb.directory(new File(userHome));
+        if (effectiveWorkDir != null && effectiveWorkDir.isDirectory()) {
+            pb.directory(effectiveWorkDir);
         }
         enrichPathForGuiApps(pb.environment());
 
@@ -655,7 +660,7 @@ public final class CliModelClient implements ModelClient {
 
     /**
      * Normalizes CLI arguments for claude, codex, and Google Antigravity (agy)
-     * and injects the dynamically selected model flag (-m / --model) when a concrete model is chosen.
+     * without additional directory authorizations.
      */
     public static List<String> normalizeArgsForExecution(
             ModelProviderType provider,
@@ -663,10 +668,26 @@ public final class CliModelClient implements ModelClient {
             List<String> args,
             String selectedModelId
     ) {
+        return normalizeArgsForExecution(provider, executable, args, selectedModelId, List.of());
+    }
+
+    /**
+     * Normalizes CLI arguments for claude, codex, and Google Antigravity (agy),
+     * injecting the dynamically selected model flag (-m / --model) and user-authorized
+     * workspace directory flags (--add-dir / -C / read-only tool permissions).
+     */
+    public static List<String> normalizeArgsForExecution(
+            ModelProviderType provider,
+            String executable,
+            List<String> args,
+            String selectedModelId,
+            List<String> authorizedDirs
+    ) {
         String canonical = canonicalCliName(executable == null || executable.isBlank()
                 ? provider.getDefaultCliExecutable() : executable);
         List<String> out = new ArrayList<>(args == null ? List.of() : args);
         boolean concreteModel = isConcreteModelId(selectedModelId);
+        List<String> cleanDirs = sanitizeDirectoryArgs(authorizedDirs);
 
         if ("codex".equals(canonical)) {
             if (out.isEmpty()) {
@@ -687,6 +708,23 @@ public final class CliModelClient implements ModelClient {
                     out.add(1, selectedModelId.trim());
                     out.add(1, "-m");
                 }
+                if (!cleanDirs.isEmpty()) {
+                    int insertPos = findCodexOptionInsertIndex(out);
+                    String activeCd = getFlagValue(out, "-C", "--cd");
+                    if (activeCd == null) {
+                        activeCd = cleanDirs.get(0);
+                        out.add(insertPos++, "-C");
+                        out.add(insertPos++, activeCd);
+                    }
+                    Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
+                    for (String dir : cleanDirs) {
+                        if (!dir.equals(activeCd) && !existingAddDirs.contains(dir)) {
+                            out.add(insertPos++, "--add-dir");
+                            out.add(insertPos++, dir);
+                            existingAddDirs.add(dir);
+                        }
+                    }
+                }
             }
             return out;
         }
@@ -695,9 +733,38 @@ public final class CliModelClient implements ModelClient {
             if (out.isEmpty()) {
                 out.addAll(tokenizeArgs(ModelProviderType.CLAUDE.getDefaultCliArgs()));
             }
+            int insertPos = findStandalonePromptPlaceholderIndex(out);
+            if (insertPos < 0) {
+                insertPos = out.size();
+            }
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
-                out.add("--model");
-                out.add(selectedModelId.trim());
+                out.add(insertPos++, "--model");
+                out.add(insertPos++, selectedModelId.trim());
+            }
+            if (!cleanDirs.isEmpty()) {
+                Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
+                for (String dir : cleanDirs) {
+                    if (!existingAddDirs.contains(dir)) {
+                        out.add(insertPos++, "--add-dir");
+                        out.add(insertPos++, dir);
+                        existingAddDirs.add(dir);
+                    }
+                }
+                if (!containsFlag(out, "--allowedTools", "--allowed-tools", "--tools",
+                        "--permission-mode", "--dangerously-skip-permissions")) {
+                    out.add(insertPos++, "--allowedTools");
+                    out.add(insertPos++, CLAUDE_READONLY_ALLOWED_TOOLS);
+                }
+                if (!containsFlag(out, "--disallowedTools", "--disallowed-tools",
+                        "--permission-mode", "--dangerously-skip-permissions")) {
+                    out.add(insertPos++, "--disallowedTools");
+                    out.add(insertPos++, CLAUDE_DISALLOWED_WRITE_TOOLS);
+                }
+                // Guard standalone positional {prompt} against variadic --add-dir / --allowedTools consumption
+                if (insertPos < out.size() && !"--".equals(out.get(insertPos))
+                        && (insertPos == 0 || !"--".equals(out.get(insertPos - 1)))) {
+                    out.add(insertPos, "--");
+                }
             }
             return out;
         }
@@ -714,6 +781,10 @@ public final class CliModelClient implements ModelClient {
                     agyArgs.add("--model");
                     agyArgs.add(selectedModelId.trim());
                 }
+                for (String dir : cleanDirs) {
+                    agyArgs.add("--add-dir");
+                    agyArgs.add(dir);
+                }
                 agyArgs.add("-p");
                 agyArgs.add("{prompt}");
                 return agyArgs;
@@ -721,6 +792,17 @@ public final class CliModelClient implements ModelClient {
             for (int i = 0; i < out.size(); i++) {
                 if ("-o".equals(out.get(i))) {
                     out.set(i, "--output-format");
+                }
+            }
+            if (!cleanDirs.isEmpty()) {
+                Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
+                int insertPos = findAgyFlagInsertIndex(out);
+                for (String dir : cleanDirs) {
+                    if (!existingAddDirs.contains(dir)) {
+                        out.add(insertPos++, "--add-dir");
+                        out.add(insertPos++, dir);
+                        existingAddDirs.add(dir);
+                    }
                 }
             }
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
@@ -731,6 +813,130 @@ public final class CliModelClient implements ModelClient {
         }
 
         return out;
+    }
+
+    private static List<String> sanitizeDirectoryArgs(List<String> dirs) {
+        if (dirs == null || dirs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> clean = new LinkedHashSet<>();
+        for (String d : dirs) {
+            if (d != null && !d.isBlank()) {
+                clean.add(d.trim());
+            }
+        }
+        return new ArrayList<>(clean);
+    }
+
+    static List<String> resolveExistingDirectories(List<String> dirs) {
+        if (dirs == null || dirs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> valid = new LinkedHashSet<>();
+        for (String raw : dirs) {
+            if (raw == null || raw.isBlank()) continue;
+            File f = new File(raw.trim());
+            if (f.isDirectory()) {
+                valid.add(canonicalOrAbsolutePath(f));
+            }
+        }
+        return new ArrayList<>(valid);
+    }
+
+    static File resolveWorkingDirectory(String primaryDir, List<String> validDirs) {
+        if (primaryDir != null && !primaryDir.isBlank()) {
+            File f = new File(primaryDir.trim());
+            if (f.isDirectory()) {
+                return new File(canonicalOrAbsolutePath(f));
+            }
+        }
+        if (validDirs != null && !validDirs.isEmpty()) {
+            File first = new File(validDirs.get(0));
+            if (first.isDirectory()) {
+                return first;
+            }
+        }
+        String userHome = System.getProperty("user.home", "");
+        if (!userHome.isBlank()) {
+            File home = new File(userHome);
+            if (home.isDirectory()) {
+                return home;
+            }
+        }
+        return null;
+    }
+
+    private static String canonicalOrAbsolutePath(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException e) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    private static int findCodexOptionInsertIndex(List<String> args) {
+        if (args.isEmpty()) return 0;
+        String last = args.get(args.size() - 1);
+        if ("-".equals(last) || last.contains("{prompt}")) {
+            return args.size() - 1;
+        }
+        return args.size();
+    }
+
+    private static int findStandalonePromptPlaceholderIndex(List<String> args) {
+        for (int i = 0; i < args.size(); i++) {
+            String tok = args.get(i);
+            if (tok.contains("{prompt}") && !tok.startsWith("-")) {
+                if (i > 0 && ("-p".equals(args.get(i - 1)) || "--print".equals(args.get(i - 1)))) {
+                    // In claude CLI, -p/--print is boolean, so "{prompt}" right after -p is still positional!
+                    return i;
+                }
+                if (i == 0 || !args.get(i - 1).startsWith("-")) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int findAgyFlagInsertIndex(List<String> args) {
+        for (int i = 0; i < args.size(); i++) {
+            String tok = args.get(i);
+            if ("-p".equals(tok) || "--print".equals(tok) || "--prompt".equals(tok) || tok.contains("{prompt}")) {
+                return i;
+            }
+        }
+        return args.size();
+    }
+
+    private static String getFlagValue(List<String> args, String... flags) {
+        for (int i = 0; i < args.size(); i++) {
+            String tok = args.get(i);
+            for (String f : flags) {
+                if (tok.equals(f) && i + 1 < args.size()) {
+                    return args.get(i + 1);
+                }
+                if (tok.startsWith(f + "=")) {
+                    return tok.substring(f.length() + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Set<String> getFlagValues(List<String> args, String... flags) {
+        Set<String> values = new LinkedHashSet<>();
+        for (int i = 0; i < args.size(); i++) {
+            String tok = args.get(i);
+            for (String f : flags) {
+                if (tok.equals(f) && i + 1 < args.size()) {
+                    values.add(args.get(i + 1));
+                } else if (tok.startsWith(f + "=")) {
+                    values.add(tok.substring(f.length() + 1));
+                }
+            }
+        }
+        return values;
     }
 
     /**
