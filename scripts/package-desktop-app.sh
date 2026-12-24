@@ -10,34 +10,59 @@ ICON_PNG="$ROOT_DIR/build/studio/tri-model-icon-256.png"
 
 PACKAGE_TYPE="${1:-app-image}" # app-image (default), dmg, pkg, exe, msi, deb, rpm
 
-find_java_home() {
+is_java_21_plus() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local ver major
+  ver="$("$bin" -version 2>&1 | head -n 1 || true)"
+  major="$(printf '%s\n' "$ver" | sed -E 's/^[^0-9]*([0-9]+).*/\1/' || true)"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 21 ))
+}
+
+is_jpackage_21_plus() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local ver major
+  ver="$("$bin" --version 2>&1 | head -n 1 || true)"
+  major="$(printf '%s\n' "$ver" | sed -E 's/^[^0-9]*([0-9]+).*/\1/' || true)"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 21 ))
+}
+
+find_java21_home() {
   local cand
-  if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
+  if [[ -n "${JAVA_HOME:-}" ]] && is_java_21_plus "$JAVA_HOME/bin/java"; then
     echo "$JAVA_HOME"
     return 0
   fi
   if [[ -x "/usr/libexec/java_home" ]]; then
     cand="$(/usr/libexec/java_home -v 21+ 2>/dev/null || true)"
-    if [[ -n "$cand" && -x "$cand/bin/java" ]] && "$cand/bin/java" -version >/dev/null 2>&1; then
+    if [[ -n "$cand" ]] && is_java_21_plus "$cand/bin/java"; then
       echo "$cand"
       return 0
     fi
   fi
   for cand in \
-    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
-    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
-    "/opt/homebrew/opt/openjdk@21" \
-    "/opt/homebrew/opt/openjdk" \
-    "/usr/local/opt/openjdk@21" \
-    "/usr/local/opt/openjdk" \
     "${PYCHARM_APP:-/Applications/PyCharm.app}/Contents/jbr/Contents/Home" \
-    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home"; do
-    if [[ -x "$cand/bin/java" ]] && "$cand/bin/java" -version >/dev/null 2>&1; then
+    "/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA CE.app/Contents/jbr/Contents/Home" \
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk" \
+    "/opt/homebrew/opt/openjdk@21" \
+    "/usr/local/opt/openjdk" \
+    "/usr/local/opt/openjdk@21" \
+    /Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/.sdkman/candidates/java/*; do
+    if [[ -d "$cand" ]] && is_java_21_plus "$cand/bin/java"; then
       echo "$cand"
       return 0
     fi
   done
-  if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+  if command -v java >/dev/null 2>&1 && is_java_21_plus "$(command -v java)"; then
     cand="$(command -v java)"
     if command -v python3 >/dev/null 2>&1; then
       python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$cand"
@@ -49,23 +74,26 @@ find_java_home() {
   return 1
 }
 
-DETECTED_JAVA_HOME="$(find_java_home || true)"
+DETECTED_JAVA_HOME="$(find_java21_home || true)"
 if [[ -z "$DETECTED_JAVA_HOME" ]]; then
-  echo "ERROR: Java 21+ not found. Install OpenJDK 21 (e.g. 'brew install openjdk@21') or PyCharm 2024.2+." >&2
+  echo "ERROR: Java 21+ not found. Install OpenJDK 21+ (e.g. 'brew install openjdk@21') or PyCharm 2024.2+." >&2
   exit 1
 fi
 
 JAVA_BIN="$DETECTED_JAVA_HOME/bin/java"
 JPACKAGE=""
-if [[ -x "$DETECTED_JAVA_HOME/bin/jpackage" ]] && "$DETECTED_JAVA_HOME/bin/jpackage" --version >/dev/null 2>&1; then
-  JPACKAGE="$DETECTED_JAVA_HOME/bin/jpackage"
-elif [[ -x "/opt/homebrew/opt/openjdk@21/bin/jpackage" ]] && "/opt/homebrew/opt/openjdk@21/bin/jpackage" --version >/dev/null 2>&1; then
-  JPACKAGE="/opt/homebrew/opt/openjdk@21/bin/jpackage"
-elif [[ -x "/opt/homebrew/opt/openjdk/bin/jpackage" ]] && "/opt/homebrew/opt/openjdk/bin/jpackage" --version >/dev/null 2>&1; then
-  JPACKAGE="/opt/homebrew/opt/openjdk/bin/jpackage"
-elif command -v jpackage >/dev/null 2>&1 && jpackage --version >/dev/null 2>&1; then
-  JPACKAGE="$(command -v jpackage)"
-fi
+for jp_cand in \
+  "$DETECTED_JAVA_HOME/bin/jpackage" \
+  "/opt/homebrew/opt/openjdk/bin/jpackage" \
+  "/opt/homebrew/opt/openjdk@21/bin/jpackage" \
+  "/usr/local/opt/openjdk/bin/jpackage" \
+  "/usr/local/opt/openjdk@21/bin/jpackage" \
+  "$(command -v jpackage 2>/dev/null || true)"; do
+  if [[ -n "$jp_cand" ]] && is_jpackage_21_plus "$jp_cand"; then
+    JPACKAGE="$jp_cand"
+    break
+  fi
+done
 
 "$ROOT_DIR/scripts/build-app.sh"
 
@@ -100,7 +128,7 @@ elif [[ "$UNAME_S" == "Darwin" ]]; then
 fi
 
 if [[ -n "$JPACKAGE" ]]; then
-  echo "==> Packaging native standalone desktop application ($PACKAGE_TYPE) with jpackage..."
+  echo "==> Packaging native standalone desktop application ($PACKAGE_TYPE) with jpackage ($("$JPACKAGE" --version 2>&1 | head -n 1))..."
   "$JPACKAGE" \
     --type "$PACKAGE_TYPE" \
     --name "$APP_DISPLAY_NAME" \
@@ -115,7 +143,7 @@ if [[ -n "$JPACKAGE" ]]; then
     --dest "$OUT_DIR" \
     ${ICON_ARGS[@]+"${ICON_ARGS[@]}"}
 elif [[ "$UNAME_S" == "Darwin" ]]; then
-  # Fallback macOS native .app bundle builder when running on PyCharm's bundled JBR (which omits jpackage)
+  # Fallback macOS native .app bundle builder when running on PyCharm's bundled JBR 21+ (which omits jpackage)
   echo "==> Building native macOS application bundle ($APP_DISPLAY_NAME.app)..."
   APP_BUNDLE="$OUT_DIR/$APP_DISPLAY_NAME.app"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
@@ -161,33 +189,53 @@ JAR_FILE="$(ls "$RES_DIR"/tri-model-studio-*.jar | head -n 1)"
 # Ensure common macOS CLI install paths (Homebrew, npm global, local bin) are visible when launched from Finder
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
 
+is_java_21_plus() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local ver major
+  ver="$("$bin" -version 2>&1 | head -n 1 || true)"
+  major="$(printf '%s\n' "$ver" | sed -E 's/^[^0-9]*([0-9]+).*/\1/' || true)"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 21 ))
+}
+
 JAVA_EXEC=""
-if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
+if [[ -n "${JAVA_HOME:-}" ]] && is_java_21_plus "$JAVA_HOME/bin/java"; then
   JAVA_EXEC="$JAVA_HOME/bin/java"
 elif [[ -x "/usr/libexec/java_home" ]]; then
   JH="$(/usr/libexec/java_home -v 21+ 2>/dev/null || true)"
-  if [[ -n "$JH" && -x "$JH/bin/java" ]]; then
+  if [[ -n "$JH" ]] && is_java_21_plus "$JH/bin/java"; then
     JAVA_EXEC="$JH/bin/java"
   fi
 fi
 if [[ -z "$JAVA_EXEC" ]]; then
   for cand in \
-    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin/java" \
-    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/bin/java" \
-    "/opt/homebrew/opt/openjdk@21/bin/java" \
-    "/opt/homebrew/opt/openjdk/bin/java" \
-    "/usr/local/opt/openjdk@21/bin/java" \
-    "/usr/local/opt/openjdk/bin/java" \
-    "/Applications/PyCharm.app/Contents/jbr/Contents/Home/bin/java" \
-    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home/bin/java"; do
-    if [[ -x "$cand" ]] && "$cand" -version >/dev/null 2>&1; then
-      JAVA_EXEC="$cand"
+    "/Applications/PyCharm.app/Contents/jbr/Contents/Home" \
+    "/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA CE.app/Contents/jbr/Contents/Home" \
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk" \
+    "/opt/homebrew/opt/openjdk@21" \
+    "/usr/local/opt/openjdk" \
+    "/usr/local/opt/openjdk@21" \
+    /Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/.sdkman/candidates/java/*; do
+    if [[ -d "$cand" ]] && is_java_21_plus "$cand/bin/java"; then
+      JAVA_EXEC="$cand/bin/java"
       break
     fi
   done
 fi
-if [[ -z "$JAVA_EXEC" ]]; then
+if [[ -z "$JAVA_EXEC" ]] && command -v java >/dev/null 2>&1 && is_java_21_plus "$(command -v java)"; then
   JAVA_EXEC="$(command -v java)"
+fi
+if [[ -z "$JAVA_EXEC" ]]; then
+  osascript -e 'display alert "Java 21+ Required" message "Install OpenJDK 21+ (brew install openjdk@21) or PyCharm 2024.2+ to run Tri-Model AI Studio."' >/dev/null 2>&1 || true
+  exit 1
 fi
 
 ICON_FLAG=()
@@ -205,7 +253,7 @@ EOF
     hdiutil create -volname "Tri-Model AI Studio" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_OUT" >/dev/null
   fi
 else
-  echo "ERROR: 'jpackage' tool not found in JDK at $DETECTED_JAVA_HOME. Install a full OpenJDK 21 distribution." >&2
+  echo "ERROR: 'jpackage' (JDK 21+) not found. Install a full OpenJDK 21+ distribution." >&2
   exit 1
 fi
 

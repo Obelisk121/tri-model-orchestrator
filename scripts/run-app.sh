@@ -18,43 +18,59 @@ if [[ "$REBUILD" == "true" || ! -f "$APP_JAR" ]]; then
   "$ROOT_DIR/scripts/build-app.sh"
 fi
 
-find_java_bin() {
+is_java_21_plus() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local ver major
+  ver="$("$bin" -version 2>&1 | head -n 1 || true)"
+  major="$(printf '%s\n' "$ver" | sed -E 's/^[^0-9]*([0-9]+).*/\1/' || true)"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 21 ))
+}
+
+find_java21_bin() {
   local cand
-  if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
+  if [[ -n "${JAVA_HOME:-}" ]] && is_java_21_plus "$JAVA_HOME/bin/java"; then
     echo "$JAVA_HOME/bin/java"
     return 0
   fi
   if [[ -x "/usr/libexec/java_home" ]]; then
     cand="$(/usr/libexec/java_home -v 21+ 2>/dev/null || true)"
-    if [[ -n "$cand" && -x "$cand/bin/java" ]] && "$cand/bin/java" -version >/dev/null 2>&1; then
+    if [[ -n "$cand" ]] && is_java_21_plus "$cand/bin/java"; then
       echo "$cand/bin/java"
       return 0
     fi
   fi
   for cand in \
-    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin/java" \
-    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/bin/java" \
-    "/opt/homebrew/opt/openjdk@21/bin/java" \
-    "/opt/homebrew/opt/openjdk/bin/java" \
-    "/usr/local/opt/openjdk@21/bin/java" \
-    "/usr/local/opt/openjdk/bin/java" \
-    "${PYCHARM_APP:-/Applications/PyCharm.app}/Contents/jbr/Contents/Home/bin/java" \
-    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home/bin/java"; do
-    if [[ -x "$cand" ]] && "$cand" -version >/dev/null 2>&1; then
-      echo "$cand"
+    "${PYCHARM_APP:-/Applications/PyCharm.app}/Contents/jbr/Contents/Home" \
+    "/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA CE.app/Contents/jbr/Contents/Home" \
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk" \
+    "/opt/homebrew/opt/openjdk@21" \
+    "/usr/local/opt/openjdk" \
+    "/usr/local/opt/openjdk@21" \
+    /Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/.sdkman/candidates/java/*; do
+    if [[ -d "$cand" ]] && is_java_21_plus "$cand/bin/java"; then
+      echo "$cand/bin/java"
       return 0
     fi
   done
-  if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+  if command -v java >/dev/null 2>&1 && is_java_21_plus "$(command -v java)"; then
     command -v java
     return 0
   fi
   return 1
 }
 
-JAVA_BIN="$(find_java_bin || true)"
+JAVA_BIN="$(find_java21_bin || true)"
 if [[ -z "$JAVA_BIN" ]]; then
-  echo "ERROR: Java 21+ runtime not found. Install OpenJDK 21 (e.g. 'brew install openjdk@21') or PyCharm 2024.2+." >&2
+  echo "ERROR: Java 21+ runtime not found. Install OpenJDK 21+ (e.g. 'brew install openjdk@21') or PyCharm 2024.2+." >&2
   exit 1
 fi
 

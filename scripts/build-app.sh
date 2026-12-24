@@ -5,34 +5,50 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="tri-model-studio"
 APP_VERSION="1.6.3"
 
-find_java_home() {
+is_javac_21_plus() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local ver major
+  ver="$("$bin" -version 2>&1 | head -n 1 || true)"
+  major="$(printf '%s\n' "$ver" | sed -E 's/^[^0-9]*([0-9]+).*/\1/' || true)"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 21 ))
+}
+
+find_java21_home() {
   local cand
-  if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/javac" ]] && "$JAVA_HOME/bin/javac" -version >/dev/null 2>&1; then
+  if [[ -n "${JAVA_HOME:-}" ]] && is_javac_21_plus "$JAVA_HOME/bin/javac"; then
     echo "$JAVA_HOME"
     return 0
   fi
   if [[ -x "/usr/libexec/java_home" ]]; then
     cand="$(/usr/libexec/java_home -v 21+ 2>/dev/null || true)"
-    if [[ -n "$cand" && -x "$cand/bin/javac" ]] && "$cand/bin/javac" -version >/dev/null 2>&1; then
+    if [[ -n "$cand" ]] && is_javac_21_plus "$cand/bin/javac"; then
       echo "$cand"
       return 0
     fi
   fi
   for cand in \
-    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
-    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
-    "/opt/homebrew/opt/openjdk@21" \
-    "/opt/homebrew/opt/openjdk" \
-    "/usr/local/opt/openjdk@21" \
-    "/usr/local/opt/openjdk" \
     "${PYCHARM_APP:-/Applications/PyCharm.app}/Contents/jbr/Contents/Home" \
-    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home"; do
-    if [[ -x "$cand/bin/javac" ]] && "$cand/bin/javac" -version >/dev/null 2>&1; then
+    "/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm.app/Contents/jbr/Contents/Home" \
+    "$HOME/Applications/PyCharm CE.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home" \
+    "/Applications/IntelliJ IDEA CE.app/Contents/jbr/Contents/Home" \
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
+    "/opt/homebrew/opt/openjdk" \
+    "/opt/homebrew/opt/openjdk@21" \
+    "/usr/local/opt/openjdk" \
+    "/usr/local/opt/openjdk@21" \
+    /Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/Library/Java/JavaVirtualMachines/*/Contents/Home \
+    "$HOME"/.sdkman/candidates/java/*; do
+    if [[ -d "$cand" ]] && is_javac_21_plus "$cand/bin/javac"; then
       echo "$cand"
       return 0
     fi
   done
-  if command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
+  if command -v javac >/dev/null 2>&1 && is_javac_21_plus "$(command -v javac)"; then
     cand="$(command -v javac)"
     if command -v python3 >/dev/null 2>&1; then
       python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$cand"
@@ -44,13 +60,16 @@ find_java_home() {
   return 1
 }
 
-DETECTED_JAVA_HOME="$(find_java_home || true)"
+DETECTED_JAVA_HOME="$(find_java21_home || true)"
 if [[ -z "$DETECTED_JAVA_HOME" ]]; then
-  echo "ERROR: Java 21+ (javac) not found. Install OpenJDK 21 (e.g. 'brew install openjdk@21') or PyCharm 2024.2+." >&2
+  echo "ERROR: Java 21+ compiler (javac >= 21) was not found." >&2
+  echo "Install OpenJDK 21+ (e.g. 'brew install openjdk@21') or ensure PyCharm 2024.2+ is at /Applications/PyCharm.app." >&2
   exit 1
 fi
 
 JAVAC="$DETECTED_JAVA_HOME/bin/javac"
+echo "==> Using Java 21+ toolchain: $("$JAVAC" -version 2>&1 | head -n 1) ($DETECTED_JAVA_HOME)"
+
 if [[ -x "$DETECTED_JAVA_HOME/bin/jar" ]] && "$DETECTED_JAVA_HOME/bin/jar" --version >/dev/null 2>&1; then
   JAR_BIN="$DETECTED_JAVA_HOME/bin/jar"
 else
@@ -75,6 +94,8 @@ resolve_gson_jar() {
     /usr/share/java \
     /opt/homebrew/Cellar/maven/*/libexec/lib \
     "${PYCHARM_APP:-/Applications/PyCharm.app}/Contents/lib" \
+    "/Applications/PyCharm CE.app/Contents/lib" \
+    "$HOME/Applications/PyCharm.app/Contents/lib" \
     "$HOME/.m2/repository/com/google/code/gson/gson" \
     "$HOME/.gradle/caches/modules-2/files-2.1/com.google.code.gson/gson"; do
     if [[ -d "$dir" ]]; then
