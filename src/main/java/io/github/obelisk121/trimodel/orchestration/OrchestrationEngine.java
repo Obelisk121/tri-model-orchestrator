@@ -3,6 +3,7 @@ package io.github.obelisk121.trimodel.orchestration;
 import io.github.obelisk121.trimodel.model.AgentSkillConfig;
 import io.github.obelisk121.trimodel.model.ChatMessage;
 import io.github.obelisk121.trimodel.model.ContextAttachment;
+import io.github.obelisk121.trimodel.model.ModelProgressEvent;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.ModelRequest;
 import io.github.obelisk121.trimodel.model.ModelResponse;
@@ -12,6 +13,7 @@ import io.github.obelisk121.trimodel.model.OrchestrationResult;
 import io.github.obelisk121.trimodel.model.ProposedFileChange;
 import io.github.obelisk121.trimodel.model.RoleAssignment;
 import io.github.obelisk121.trimodel.model.StageResult;
+import io.github.obelisk121.trimodel.provider.CliModelClient;
 import io.github.obelisk121.trimodel.provider.ModelClient;
 
 import java.util.ArrayList;
@@ -27,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -261,6 +264,32 @@ public final class OrchestrationEngine {
             OrchestrationListener listener,
             BooleanSupplier isCancelled
     ) {
+        return executeApprovedCoderPass(
+                originalTaskPrompt,
+                approvedOutputMarkdown,
+                developerApprovalNotes,
+                options,
+                listener,
+                isCancelled,
+                false,
+                null
+        );
+    }
+
+    /**
+     * Executes an explicit developer-approved Coder implementation pass, optionally operating directly
+     * inside an isolated Git worktree with real-time file/tool progress event streaming.
+     */
+    public OrchestrationResult executeApprovedCoderPass(
+            String originalTaskPrompt,
+            String approvedOutputMarkdown,
+            String developerApprovalNotes,
+            RunOptions options,
+            OrchestrationListener listener,
+            BooleanSupplier isCancelled,
+            boolean allowDirectWorktreeEdits,
+            Consumer<ModelProgressEvent> progressListener
+    ) {
         OrchestrationListener cb = listener == null ? OrchestrationListener.NO_OP : listener;
         BooleanSupplier cancel = isCancelled == null ? () -> false : isCancelled;
         long startNanos = System.nanoTime();
@@ -278,12 +307,22 @@ public final class OrchestrationEngine {
 
         List<StageResult> stages = Collections.synchronizedList(new ArrayList<>());
         ModelClient coder = resolveClient(options.roles().getCoder(), "Approved Coder", cb);
+        boolean cliDirectEdits = allowDirectWorktreeEdits
+                && (coder instanceof CliModelClient)
+                && !coder.getModelId().startsWith("cli:agy")
+                && !options.workingDirectory().isBlank();
 
         StringBuilder prompt = new StringBuilder();
         if (originalTaskPrompt != null && !originalTaskPrompt.isBlank()) {
             prompt.append("## Original Developer Task\n").append(originalTaskPrompt.trim()).append("\n\n");
         }
-        String ctx = fullContextBlock(options);
+        String ctx = PromptTemplates.buildFullContextBlock(
+                options.attachments(),
+                options.workingDirectory(),
+                options.authorizedDirectories(),
+                options.workspaceSummaryMarkdown(),
+                cliDirectEdits
+        );
         if (!ctx.isBlank()) {
             prompt.append(ctx.trim()).append("\n\n");
         }
@@ -296,18 +335,28 @@ public final class OrchestrationEngine {
                     .append("\n");
         }
 
+        String sysPrompt = cliDirectEdits
+                ? PromptTemplates.approvedCoderWorktreeImplementationSystem(
+                options.agentSkills(), options.customSystemInstructions())
+                : PromptTemplates.approvedCoderImplementationSystem(
+                options.agentSkills(), options.customSystemInstructions());
+
         StageResult coderStage = runStage(
                 "approved-coder-impl",
                 "Approved Output -> Coder Implementation",
-                "Implements developer-approved changes across workspace files",
+                cliDirectEdits
+                        ? "Applies surgical edits directly inside isolated Git worktree"
+                        : "Implements developer-approved changes across workspace files",
                 coder,
-                PromptTemplates.approvedCoderImplementationSystem(options.agentSkills(), options.customSystemInstructions()),
+                sysPrompt,
                 prompt.toString(),
                 options.history(),
                 options,
                 stages,
                 cb,
-                cancel
+                cancel,
+                cliDirectEdits,
+                progressListener
         );
 
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -917,7 +966,51 @@ public final class OrchestrationEngine {
             OrchestrationListener cb,
             BooleanSupplier cancel
     ) {
+        return runStage(
+                stageId,
+                stageName,
+                roleDescription,
+                client,
+                systemPrompt,
+                userPrompt,
+                history,
+                options,
+                stages,
+                cb,
+                cancel,
+                false,
+                null
+        );
+    }
+
+    private StageResult runStage(
+            String stageId,
+            String stageName,
+            String roleDescription,
+            ModelClient client,
+            String systemPrompt,
+            String userPrompt,
+            List<ChatMessage> history,
+            RunOptions options,
+            List<StageResult> stages,
+            OrchestrationListener cb,
+            BooleanSupplier cancel,
+            boolean allowDirectWorkspaceEdits,
+            Consumer<ModelProgressEvent> progressListener
+    ) {
         cb.onStageStarted(stageId, stageName, client.getProviderType(), client.getModelId());
+        if (progressListener != null && !(client instanceof CliModelClient)) {
+            try {
+                progressListener.accept(ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.CONNECTED,
+                        "Requesting code changes from " + client.getProviderType().getShortName()
+                                + " (" + client.getModelId() + ")...",
+                        "",
+                        0L
+                ));
+            } catch (Throwable ignored) {
+            }
+        }
         ModelRequest req = new ModelRequest(
                 systemPrompt,
                 userPrompt,
@@ -925,7 +1018,9 @@ public final class OrchestrationEngine {
                 options.maxOutputTokens(),
                 options.timeoutSeconds(),
                 options.workingDirectory(),
-                options.authorizedDirectories()
+                options.authorizedDirectories(),
+                allowDirectWorkspaceEdits,
+                progressListener
         );
         ModelResponse resp = client.generate(req, cancel);
         String verdict = resp.success() ? parseVerdict(resp.content()) : "";

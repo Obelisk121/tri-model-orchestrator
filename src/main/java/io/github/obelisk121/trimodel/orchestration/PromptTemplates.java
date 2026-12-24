@@ -141,6 +141,15 @@ public final class PromptTemplates {
             List<String> authorizedDirectories,
             String workspaceSummaryMarkdown
     ) {
+        return buildWorkspaceAccessBlock(workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, false);
+    }
+
+    public static String buildWorkspaceAccessBlock(
+            String workingDirectory,
+            List<String> authorizedDirectories,
+            String workspaceSummaryMarkdown,
+            boolean allowDirectEdits
+    ) {
         String primary = workingDirectory == null ? "" : workingDirectory.trim();
         List<String> dirs = authorizedDirectories == null ? List.of() : authorizedDirectories;
         String summary = workspaceSummaryMarkdown == null ? "" : workspaceSummaryMarkdown.trim();
@@ -153,18 +162,26 @@ public final class PromptTemplates {
             sb.append("- **Primary Target Root:** `").append(primary).append("`\n");
         }
         if (!dirs.isEmpty()) {
-            sb.append("- **Authorized Directories (Read-Only Access Granted):** ");
+            sb.append(allowDirectEdits
+                    ? "- **Authorized Git Worktree Directories (Direct Read/Edit Access Granted):** "
+                    : "- **Authorized Directories (Read-Only Access Granted):** ");
             for (int i = 0; i < dirs.size(); i++) {
                 if (i > 0) sb.append(", ");
                 sb.append("`").append(dirs.get(i)).append("`");
             }
             sb.append("\n");
         }
-        sb.append("- **Inspection & Output Rule:** You are authorized to read, list, and search files inside the path(s) above. ")
-                .append("Do NOT write or edit files on disk directly; emit any proposed file edits using `### FILE: relative/path` ")
-                .append(!primary.isBlank() ? "relative to `" + primary + "`.\n" : "blocks.\n");
-        sb.append("- **Fast Tool Budget Rule:** Keep tool exploration strictly bounded (at most 3–5 tool turns total, batching parallel file reads in a single turn). ")
-                .append("Do NOT read `.agents/`, `.claude/`, `.codex/`, `.cursor/`, or `SKILL.md` files inside the target repository, and do NOT run tests, builds, or repo-wide sweeps unless specifically needed to verify a directly referenced symbol.\n");
+        if (allowDirectEdits) {
+            sb.append("- **Isolated Git Worktree Edit Rule:** You are running inside an isolated Git worktree")
+                    .append(!primary.isBlank() ? " at `" + primary + "`" : "")
+                    .append(". Apply surgical code edits directly to files inside this worktree using `Edit` / `Write` tools instead of pasting whole unchanged files into Markdown.\n");
+        } else {
+            sb.append("- **Inspection & Output Rule:** You are authorized to read, list, and search files inside the path(s) above. ")
+                    .append("Do NOT write or edit files on disk directly; emit any proposed file edits using `### FILE: relative/path` ")
+                    .append(!primary.isBlank() ? "relative to `" + primary + "`.\n" : "blocks.\n");
+        }
+        sb.append("- **Fast Tool Budget Rule:** Keep tool exploration strictly bounded and batch parallel file reads in a single turn. ")
+                .append("Do NOT read `.agents/`, `.claude/`, `.codex/`, `.cursor/`, or `SKILL.md` files inside the target repository, and do NOT run full test/build suites unless specifically requested.\n");
         if (!summary.isBlank()) {
             sb.append("\n").append(summary).append("\n");
         }
@@ -177,7 +194,18 @@ public final class PromptTemplates {
             List<String> authorizedDirectories,
             String workspaceSummaryMarkdown
     ) {
-        String wsBlock = buildWorkspaceAccessBlock(workingDirectory, authorizedDirectories, workspaceSummaryMarkdown);
+        return buildFullContextBlock(attachments, workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, false);
+    }
+
+    public static String buildFullContextBlock(
+            List<ContextAttachment> attachments,
+            String workingDirectory,
+            List<String> authorizedDirectories,
+            String workspaceSummaryMarkdown,
+            boolean allowDirectEdits
+    ) {
+        String wsBlock = buildWorkspaceAccessBlock(
+                workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, allowDirectEdits);
         String attBlock = buildContextBlock(attachments);
         if (wsBlock.isBlank()) return attBlock;
         if (attBlock.isBlank()) return wsBlock;
@@ -232,6 +260,17 @@ public final class PromptTemplates {
                 2. Start with a concise Markdown summary table listing every file you are creating or modifying (`| Action | File Path | Summary of Change |`).
                 3. Output EVERY new or modified file in full using the exact `### FILE: relative/path/to/file` protocol below — never emit partial fragments or `# ... existing code ...` placeholders.
                 """ + CODE_OUTPUT_PROTOCOL, skills, true, custom);
+    }
+
+    public static String approvedCoderWorktreeImplementationSystem(AgentSkillConfig skills, String custom) {
+        return withSkillsAndCustom("""
+                You are the Senior Software Engineer (Primary Coder) executing a DEVELOPER-APPROVED specification inside an ISOLATED GIT WORKTREE.
+                The developer's main checkout is safely untouched; you have direct write access inside this dedicated Git worktree directory.
+                Requirements:
+                1. Read the relevant target files in the worktree first so your edits match exact types, imports, indentation, and surrounding code.
+                2. Apply surgical, production-ready code edits DIRECTLY to the files inside this worktree using your `Edit` / `Write` tools — do NOT waste tokens pasting entire unchanged files into your chat output.
+                3. Once your file edits are written to disk, return a concise Markdown summary table (`| Action | File Path | Summary of Change |`) plus brief verification notes so the developer can review the Git worktree diff and merge/apply when ready.
+                """, skills, true, custom);
     }
 
     public static String reviewerSystem(String custom) {

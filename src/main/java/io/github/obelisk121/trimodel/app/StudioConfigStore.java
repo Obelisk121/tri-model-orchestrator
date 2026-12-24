@@ -87,6 +87,13 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         return defaultConfigDir().resolve("mounts");
     }
 
+    public Path getWorktreesDirectory() {
+        if (configFile != null && configFile.getParent() != null) {
+            return configFile.getParent().toAbsolutePath().normalize().resolve("worktrees");
+        }
+        return defaultConfigDir().resolve("worktrees");
+    }
+
     public synchronized void loadFromDisk() {
         if (configFile == null || !Files.isRegularFile(configFile)) {
             ensureDefaults(state);

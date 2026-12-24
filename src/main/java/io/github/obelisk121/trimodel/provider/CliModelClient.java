@@ -1,11 +1,13 @@
 package io.github.obelisk121.trimodel.provider;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.obelisk121.trimodel.auth.BrowserOpener;
 import io.github.obelisk121.trimodel.model.ChatMessage;
+import io.github.obelisk121.trimodel.model.ModelProgressEvent;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.ModelRequest;
 import io.github.obelisk121.trimodel.model.ModelResponse;
@@ -40,15 +42,20 @@ import java.util.regex.Pattern;
 /**
  * Executes a local AI CLI tool (claude, codex, or Google Antigravity agy) without shell interpolation.
  * Automatically resolves macOS, Linux, and Windows executable paths, normalizes per-CLI arguments
- * and live-selected model flags, checks authentication status, and runs browser sign-in/sign-out.
+ * and live-selected model flags, streams live tool/file progress events, checks authentication status,
+ * and runs browser sign-in/sign-out.
  */
 public final class CliModelClient implements ModelClient {
     private static final Gson GSON = new Gson();
     private static final Pattern URL_PATTERN = Pattern.compile("https://[^\\s\"'<>\\])]+");
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile(
             "\\u001B\\[[;?\\d]*[ -/]*[@-~]|\\u001B\\](?:[^\\u0007\\u001B]|\\u001B[^\\\\])*(?:\\u0007|\\u001B\\\\)");
+    private static final Pattern FILE_HEADER_PROGRESS_PATTERN =
+            Pattern.compile("###\\s*FILE:\\s*([^\\r\\n`]+)");
     public static final String CLAUDE_READONLY_ALLOWED_TOOLS =
             "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
+    public static final String CLAUDE_WORKTREE_WRITE_ALLOWED_TOOLS =
+            "Read,Glob,Grep,Edit,Write,MultiEdit,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
     public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
     public static final int MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000;
@@ -167,7 +174,13 @@ public final class CliModelClient implements ModelClient {
 
         String canonicalExe = canonicalCliName(executable);
         List<String> parsedArgs = normalizeArgsForExecution(
-                providerType, executable, tokenizeArgs(argsTemplate), selectedModelId, validAuthorizedDirs);
+                providerType,
+                executable,
+                tokenizeArgs(argsTemplate),
+                selectedModelId,
+                validAuthorizedDirs,
+                request.allowDirectWorkspaceEdits()
+        );
         CliExecutionPlan execPlan = prepareProcessArgsAndStdin(canonicalExe, parsedArgs, combinedPrompt);
         command.addAll(execPlan.args());
 
@@ -176,6 +189,17 @@ public final class CliModelClient implements ModelClient {
             pb.directory(effectiveWorkDir);
         }
         enrichPathForGuiApps(pb.environment());
+
+        Consumer<ModelProgressEvent> progressListener = request.progressListener();
+        String workDirPath = effectiveWorkDir != null ? effectiveWorkDir.getAbsolutePath() : "";
+        emitProgressSafe(progressListener, ModelProgressEvent.of(
+                ModelProgressEvent.Kind.CONNECTED,
+                "Launching " + canonicalExe + " CLI"
+                        + (request.allowDirectWorkspaceEdits() ? " (isolated worktree edit mode)" : "")
+                        + "...",
+                "",
+                0L
+        ));
 
         Process process;
         try {
@@ -189,8 +213,27 @@ public final class CliModelClient implements ModelClient {
         StringBuilder stdout = new StringBuilder();
         StringBuilder stderr = new StringBuilder();
         AtomicLong lastActivityNanos = new AtomicLong(startNanos);
-        Thread outThread = startReaderThread(process.getInputStream(), stdout, lastActivityNanos);
-        Thread errThread = startReaderThread(process.getErrorStream(), stderr, lastActivityNanos);
+        AtomicLong totalCharsReceived = new AtomicLong(0L);
+        Thread outThread = startReaderThread(
+                process.getInputStream(),
+                stdout,
+                lastActivityNanos,
+                totalCharsReceived,
+                progressListener == null ? null
+                        : line -> observeCliStreamLine(
+                        canonicalExe, line, false, workDirPath, totalCharsReceived.get(), progressListener),
+                progressListener
+        );
+        Thread errThread = startReaderThread(
+                process.getErrorStream(),
+                stderr,
+                lastActivityNanos,
+                totalCharsReceived,
+                progressListener == null ? null
+                        : line -> observeCliStreamLine(
+                        canonicalExe, line, true, workDirPath, totalCharsReceived.get(), progressListener),
+                null
+        );
 
         try {
             if (execPlan.stdinPayload() != null) {
@@ -865,6 +908,21 @@ public final class CliModelClient implements ModelClient {
             String selectedModelId,
             List<String> authorizedDirs
     ) {
+        return normalizeArgsForExecution(provider, executable, args, selectedModelId, authorizedDirs, false);
+    }
+
+    /**
+     * Normalizes CLI arguments for claude, codex, and Google Antigravity (agy),
+     * optionally granting direct file-edit tool access when operating inside an isolated Git worktree.
+     */
+    public static List<String> normalizeArgsForExecution(
+            ModelProviderType provider,
+            String executable,
+            List<String> args,
+            String selectedModelId,
+            List<String> authorizedDirs,
+            boolean allowDirectWorkspaceEdits
+    ) {
         String canonical = canonicalCliName(executable == null || executable.isBlank()
                 ? provider.getDefaultCliExecutable() : executable);
         List<String> out = new ArrayList<>(args == null ? List.of() : args);
@@ -889,6 +947,29 @@ public final class CliModelClient implements ModelClient {
                 if (concreteModel && !containsFlag(out, "-m", "--model")) {
                     out.add(1, selectedModelId.trim());
                     out.add(1, "-m");
+                }
+                if (allowDirectWorkspaceEdits) {
+                    boolean upgradedSandbox = false;
+                    for (int i = 0; i < out.size(); i++) {
+                        String tok = out.get(i);
+                        if (("-s".equals(tok) || "--sandbox".equals(tok)) && i + 1 < out.size()) {
+                            if ("read-only".equalsIgnoreCase(out.get(i + 1))) {
+                                out.set(i + 1, "workspace-write");
+                            }
+                            upgradedSandbox = true;
+                        } else if (tok.regionMatches(true, 0, "--sandbox=", 0, "--sandbox=".length())) {
+                            String val = tok.substring("--sandbox=".length()).trim();
+                            if ("read-only".equalsIgnoreCase(val)) {
+                                out.set(i, "--sandbox=workspace-write");
+                            }
+                            upgradedSandbox = true;
+                        }
+                    }
+                    if (!upgradedSandbox) {
+                        int sbPos = findCodexOptionInsertIndex(out);
+                        out.add(sbPos++, "-s");
+                        out.add(sbPos, "workspace-write");
+                    }
                 }
                 if (!cleanDirs.isEmpty()) {
                     int insertPos = findCodexOptionInsertIndex(out);
@@ -915,11 +996,39 @@ public final class CliModelClient implements ModelClient {
             if (out.isEmpty()) {
                 out.addAll(tokenizeArgs(ModelProviderType.CLAUDE.getDefaultCliArgs()));
             }
+            // Upgrade --output-format text to stream-json so every tool/thought/turn flushes live NDJSON
+            // heartbeats to stdout (preventing 360s silent stdout timeouts during multi-file generation).
+            boolean isPrintMode = out.contains("-p") || out.contains("--print");
+            boolean sawOutputFormat = false;
+            for (int i = 0; i < out.size(); i++) {
+                String tok = out.get(i);
+                if ("--output-format".equals(tok) && i + 1 < out.size()) {
+                    sawOutputFormat = true;
+                    if ("text".equalsIgnoreCase(out.get(i + 1))) {
+                        out.set(i + 1, "stream-json");
+                    }
+                } else if (tok.regionMatches(true, 0, "--output-format=", 0, "--output-format=".length())) {
+                    sawOutputFormat = true;
+                    String fmtVal = tok.substring("--output-format=".length()).trim();
+                    if ("text".equalsIgnoreCase(fmtVal) || fmtVal.isEmpty()) {
+                        out.set(i, "--output-format=stream-json");
+                    }
+                }
+            }
             int insertPos = findStandalonePromptPlaceholderIndex(out);
             if (insertPos < 0) {
                 insertPos = out.size();
             }
-            if ((out.contains("-p") || out.contains("--print")) && !out.contains("--no-session-persistence")) {
+            if (isPrintMode && !sawOutputFormat) {
+                out.add(insertPos++, "--output-format");
+                out.add(insertPos++, "stream-json");
+            }
+            String effectiveFmt = getFlagValue(out, "--output-format");
+            if (isPrintMode && "stream-json".equalsIgnoreCase(effectiveFmt) && !out.contains("--verbose")) {
+                // Claude Code CLI requires --verbose whenever -p/--print is combined with --output-format stream-json
+                out.add(insertPos++, "--verbose");
+            }
+            if (isPrintMode && !out.contains("--no-session-persistence")) {
                 out.add(insertPos++, "--no-session-persistence");
             }
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
@@ -938,15 +1047,27 @@ public final class CliModelClient implements ModelClient {
                         existingAddDirs.add(dir);
                     }
                 }
-                if (!containsFlag(out, "--allowedTools", "--allowed-tools", "--tools",
-                        "--permission-mode", "--dangerously-skip-permissions")) {
-                    out.add(insertPos++, "--allowedTools");
-                    out.add(insertPos++, CLAUDE_READONLY_ALLOWED_TOOLS);
-                }
-                if (!containsFlag(out, "--disallowedTools", "--disallowed-tools",
-                        "--permission-mode", "--dangerously-skip-permissions")) {
-                    out.add(insertPos++, "--disallowedTools");
-                    out.add(insertPos++, CLAUDE_DISALLOWED_WRITE_TOOLS);
+                if (allowDirectWorkspaceEdits) {
+                    if (!containsFlag(out, "--allowedTools", "--allowed-tools", "--tools",
+                            "--dangerously-skip-permissions")) {
+                        out.add(insertPos++, "--allowedTools");
+                        out.add(insertPos++, CLAUDE_WORKTREE_WRITE_ALLOWED_TOOLS);
+                    }
+                    if (!containsFlag(out, "--permission-mode", "--dangerously-skip-permissions")) {
+                        out.add(insertPos++, "--permission-mode");
+                        out.add(insertPos++, "acceptEdits");
+                    }
+                } else {
+                    if (!containsFlag(out, "--allowedTools", "--allowed-tools", "--tools",
+                            "--permission-mode", "--dangerously-skip-permissions")) {
+                        out.add(insertPos++, "--allowedTools");
+                        out.add(insertPos++, CLAUDE_READONLY_ALLOWED_TOOLS);
+                    }
+                    if (!containsFlag(out, "--disallowedTools", "--disallowed-tools",
+                            "--permission-mode", "--dangerously-skip-permissions")) {
+                        out.add(insertPos++, "--disallowedTools");
+                        out.add(insertPos++, CLAUDE_DISALLOWED_WRITE_TOOLS);
+                    }
                 }
                 // Guard standalone positional {prompt} against variadic --add-dir / --allowedTools consumption
                 if (insertPos < out.size() && !"--".equals(out.get(insertPos))
@@ -1657,18 +1778,60 @@ public final class CliModelClient implements ModelClient {
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target) {
-        return startReaderThread(stream, target, null);
+        return startReaderThread(stream, target, null, null, null, null);
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target, AtomicLong lastActivityNanos) {
+        return startReaderThread(stream, target, lastActivityNanos, null, null, null);
+    }
+
+    private static Thread startReaderThread(
+            InputStream stream,
+            StringBuilder target,
+            AtomicLong lastActivityNanos,
+            AtomicLong totalCharsCounter,
+            Consumer<String> lineObserver,
+            Consumer<ModelProgressEvent> heartbeatListener
+    ) {
         Thread t = new Thread(() -> {
+            StringBuilder lineBuf = lineObserver != null ? new StringBuilder(512) : null;
+            long lastHeartbeatNanos = 0L;
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 char[] buf = new char[4096];
                 int n;
                 while ((n = reader.read(buf)) != -1) {
                     target.append(buf, 0, n);
+                    long now = System.nanoTime();
                     if (lastActivityNanos != null && n > 0) {
-                        lastActivityNanos.set(System.nanoTime());
+                        lastActivityNanos.set(now);
+                    }
+                    long totalChars = totalCharsCounter != null ? totalCharsCounter.addAndGet(n) : target.length();
+                    if (heartbeatListener != null && now - lastHeartbeatNanos >= TimeUnit.MILLISECONDS.toNanos(450)) {
+                        lastHeartbeatNanos = now;
+                        emitProgressSafe(heartbeatListener, ModelProgressEvent.heartbeat(totalChars));
+                    }
+                    if (lineBuf != null) {
+                        for (int i = 0; i < n; i++) {
+                            char c = buf[i];
+                            if (c == '\n' || c == '\r') {
+                                if (lineBuf.length() > 0) {
+                                    String completedLine = lineBuf.toString();
+                                    lineBuf.setLength(0);
+                                    try {
+                                        lineObserver.accept(completedLine);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            } else if (lineBuf.length() < 512_000) {
+                                lineBuf.append(c);
+                            }
+                        }
+                    }
+                }
+                if (lineBuf != null && lineBuf.length() > 0) {
+                    try {
+                        lineObserver.accept(lineBuf.toString());
+                    } catch (Throwable ignored) {
                     }
                 }
             } catch (IOException ignored) {
@@ -1677,6 +1840,326 @@ public final class CliModelClient implements ModelClient {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    private static void emitProgressSafe(Consumer<ModelProgressEvent> listener, ModelProgressEvent event) {
+        if (listener == null || event == null) {
+            return;
+        }
+        try {
+            listener.accept(event);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Inspects a single streamed stdout/stderr line from claude, agy, or codex and dispatches
+     * structured {@link ModelProgressEvent} notifications in real time.
+     */
+    public static void observeCliStreamLine(
+            String canonicalCli,
+            String rawLine,
+            boolean isStderr,
+            String workDirPath,
+            long totalChars,
+            Consumer<ModelProgressEvent> listener
+    ) {
+        if (listener == null || rawLine == null) {
+            return;
+        }
+        String cleaned = stripAnsiAndControl(rawLine).trim();
+        if (cleaned.isEmpty()) {
+            return;
+        }
+
+        if (!isStderr && cleaned.startsWith("{") && cleaned.endsWith("}")) {
+            try {
+                JsonElement el = JsonParser.parseString(cleaned);
+                if (el.isJsonObject()) {
+                    JsonObject obj = el.getAsJsonObject();
+                    if ("claude".equals(canonicalCli) && obj.has("type")) {
+                        observeClaudeJsonEvent(obj, workDirPath, totalChars, listener);
+                        return;
+                    }
+                    if ("agy".equals(canonicalCli) && obj.has("event")) {
+                        observeAgyJsonEvent(obj, workDirPath, totalChars, listener);
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Generic stdout/stderr inspection (Codex CLI tool/status lines & ### FILE: headers)
+        Matcher fileMatcher = FILE_HEADER_PROGRESS_PATTERN.matcher(cleaned);
+        if (fileMatcher.find()) {
+            String rel = relativizeProgressPath(fileMatcher.group(1).trim(), workDirPath);
+            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                    ModelProgressEvent.Kind.EDITING_FILE,
+                    "Generating " + rel,
+                    rel,
+                    isStderr ? "" : (cleaned + "\n"),
+                    totalChars
+            ));
+            return;
+        }
+
+        if (isStderr) {
+            String lower = cleaned.toLowerCase(Locale.ROOT);
+            if ("codex".equals(canonicalCli) && isCodexBannerLine(cleaned)) {
+                return;
+            }
+            if (lower.startsWith("thinking") || lower.contains("reasoning")) {
+                emitProgressSafe(listener, ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.THINKING, truncateProgress(cleaned, 110), "", totalChars));
+            } else if (lower.startsWith("exec ") || lower.startsWith("running ") || lower.contains("rg ")
+                    || lower.contains("grep ")) {
+                emitProgressSafe(listener, ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.SEARCHING, truncateProgress(cleaned, 110), "", totalChars));
+            } else if (lower.contains("apply_patch") || lower.startsWith("edit ") || lower.startsWith("updated ")) {
+                emitProgressSafe(listener, ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.EDITING_FILE, truncateProgress(cleaned, 110), "", totalChars));
+            }
+        } else {
+            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                    ModelProgressEvent.Kind.WRITING_OUTPUT,
+                    "Streaming output...",
+                    "",
+                    rawLine + "\n",
+                    totalChars
+            ));
+        }
+    }
+
+    private static void observeClaudeJsonEvent(
+            JsonObject obj,
+            String workDirPath,
+            long totalChars,
+            Consumer<ModelProgressEvent> listener
+    ) {
+        String type = getJsonString(obj, "type").trim().toLowerCase(Locale.ROOT);
+        if ("system".equals(type)) {
+            String model = getJsonString(obj, "model");
+            emitProgressSafe(listener, ModelProgressEvent.of(
+                    ModelProgressEvent.Kind.CONNECTED,
+                    "Claude session active" + (model.isBlank() ? "" : " (" + model + ")"),
+                    "",
+                    totalChars
+            ));
+            return;
+        }
+        if ("assistant".equals(type) && obj.has("message") && obj.get("message").isJsonObject()) {
+            JsonObject msg = obj.getAsJsonObject("message");
+            if (msg.has("content") && msg.get("content").isJsonArray()) {
+                JsonArray content = msg.getAsJsonArray("content");
+                for (JsonElement item : content) {
+                    if (!item.isJsonObject()) continue;
+                    JsonObject block = item.getAsJsonObject();
+                    String bType = getJsonString(block, "type").trim().toLowerCase(Locale.ROOT);
+                    if ("thinking".equals(bType)) {
+                        String thought = getJsonString(block, "thinking");
+                        emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.THINKING,
+                                thought.isBlank() ? "Thinking through implementation..." : truncateProgress(firstNonEmptyLine(thought), 110),
+                                "",
+                                thought.isBlank() ? "" : "[Thinking] " + truncateProgress(thought.replace('\n', ' '), 240) + "\n",
+                                totalChars
+                        ));
+                    } else if ("tool_use".equals(bType)) {
+                        String toolName = getJsonString(block, "name").trim();
+                        JsonObject input = (block.has("input") && block.get("input").isJsonObject())
+                                ? block.getAsJsonObject("input") : new JsonObject();
+                        String rawPath = firstNonBlank(
+                                getJsonString(input, "file_path"),
+                                getJsonString(input, "notebook_path"),
+                                getJsonString(input, "path")
+                        );
+                        String relPath = relativizeProgressPath(rawPath, workDirPath);
+                        String lowerTool = toolName.toLowerCase(Locale.ROOT);
+                        if (lowerTool.equals("read") || lowerTool.equals("notebookread")) {
+                            String label = relPath.isEmpty() ? "Reading workspace file..." : "Reading " + relPath;
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    ModelProgressEvent.Kind.READING_FILE, label, relPath,
+                                    "-> " + label + "\n", totalChars));
+                        } else if (lowerTool.equals("edit") || lowerTool.equals("multiedit")
+                                || lowerTool.equals("write") || lowerTool.equals("notebookedit")) {
+                            String verb = lowerTool.equals("write") ? "Writing " : "Editing ";
+                            String label = relPath.isEmpty() ? verb + "workspace file..." : verb + relPath;
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    ModelProgressEvent.Kind.EDITING_FILE, label, relPath,
+                                    "-> " + label + "\n", totalChars));
+                        } else if (lowerTool.equals("glob") || lowerTool.equals("grep") || lowerTool.equals("ls")) {
+                            String pat = firstNonBlank(getJsonString(input, "pattern"), relPath);
+                            String label = "Searching (" + toolName + (pat.isEmpty() ? "" : ": " + truncateProgress(pat, 60)) + ")";
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    ModelProgressEvent.Kind.SEARCHING, label, "",
+                                    "-> " + label + "\n", totalChars));
+                        } else if (lowerTool.equals("bash")) {
+                            String cmd = getJsonString(input, "command");
+                            String label = "Running: " + truncateProgress(cmd.isBlank() ? "shell command" : cmd, 72);
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    ModelProgressEvent.Kind.SEARCHING, label, "",
+                                    "-> " + label + "\n", totalChars));
+                        } else {
+                            String label = "Tool: " + (toolName.isBlank() ? "inspecting" : toolName)
+                                    + (relPath.isEmpty() ? "" : " (" + relPath + ")");
+                            emitProgressSafe(listener, ModelProgressEvent.of(
+                                    ModelProgressEvent.Kind.SEARCHING, label, relPath, totalChars));
+                        }
+                    } else if ("text".equals(bType)) {
+                        String text = getJsonString(block, "text");
+                        if (!text.isBlank()) {
+                            Matcher m = FILE_HEADER_PROGRESS_PATTERN.matcher(text);
+                            String lastFile = "";
+                            while (m.find()) {
+                                String f = relativizeProgressPath(m.group(1).trim(), workDirPath);
+                                if (!f.isEmpty()) {
+                                    lastFile = f;
+                                    emitProgressSafe(listener, ModelProgressEvent.of(
+                                            ModelProgressEvent.Kind.EDITING_FILE,
+                                            "Generated " + f,
+                                            f,
+                                            totalChars
+                                    ));
+                                }
+                            }
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    ModelProgressEvent.Kind.WRITING_OUTPUT,
+                                    lastFile.isEmpty() ? "Writing response..." : "Generated " + lastFile,
+                                    lastFile,
+                                    text.endsWith("\n") ? text : (text + "\n"),
+                                    totalChars
+                            ));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if ("stream_event".equals(type) && obj.has("event") && obj.get("event").isJsonObject()) {
+            JsonObject ev = obj.getAsJsonObject("event");
+            if (ev.has("delta") && ev.get("delta").isJsonObject()) {
+                JsonObject delta = ev.getAsJsonObject("delta");
+                String dType = getJsonString(delta, "type");
+                if ("text_delta".equals(dType)) {
+                    String chunk = getJsonString(delta, "text");
+                    if (!chunk.isEmpty()) {
+                        emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.WRITING_OUTPUT, "Streaming output...", "", chunk, totalChars));
+                    }
+                } else if ("thinking_delta".equals(dType)) {
+                    String chunk = getJsonString(delta, "thinking");
+                    if (!chunk.isEmpty()) {
+                        emitProgressSafe(listener, ModelProgressEvent.of(
+                                ModelProgressEvent.Kind.THINKING, "Thinking...", "", totalChars));
+                    }
+                }
+            }
+            return;
+        }
+        if ("result".equals(type)) {
+            emitProgressSafe(listener, ModelProgressEvent.of(
+                    ModelProgressEvent.Kind.WRITING_OUTPUT, "Completed Claude response", "", totalChars));
+        }
+    }
+
+    private static void observeAgyJsonEvent(
+            JsonObject obj,
+            String workDirPath,
+            long totalChars,
+            Consumer<ModelProgressEvent> listener
+    ) {
+        String event = getJsonString(obj, "event").trim().toLowerCase(Locale.ROOT);
+        if ("init".equals(event)) {
+            String model = (obj.has("init") && obj.get("init").isJsonObject())
+                    ? getJsonString(obj.getAsJsonObject("init"), "model") : "";
+            emitProgressSafe(listener, ModelProgressEvent.of(
+                    ModelProgressEvent.Kind.CONNECTED,
+                    "Antigravity session active" + (model.isBlank() ? "" : " (" + model + ")"),
+                    "",
+                    totalChars
+            ));
+            return;
+        }
+        if ("step_update".equals(event) && obj.has("step_update") && obj.get("step_update").isJsonObject()) {
+            JsonObject su = obj.getAsJsonObject("step_update");
+            String stepType = getJsonString(su, "step_type").trim().toLowerCase(Locale.ROOT);
+            String delta = firstNonBlank(getJsonString(su, "text_delta"), getJsonString(su, "text"), getJsonString(su, "thought"));
+            if ("thought".equals(stepType) || "thinking".equals(stepType) || "reasoning".equals(stepType)) {
+                emitProgressSafe(listener, ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.THINKING,
+                        delta.isBlank() ? "Thinking..." : truncateProgress(firstNonEmptyLine(delta), 110),
+                        "",
+                        totalChars
+                ));
+            } else if ("tool".equals(stepType) || "tool_call".equals(stepType)) {
+                String toolName = firstNonBlank(getJsonString(su, "tool_name"), getJsonString(su, "title"), "workspace tool");
+                String rawPath = firstNonBlank(getJsonString(su, "file_path"), getJsonString(su, "path"));
+                String rel = relativizeProgressPath(rawPath, workDirPath);
+                String lower = toolName.toLowerCase(Locale.ROOT);
+                ModelProgressEvent.Kind kind = (lower.contains("edit") || lower.contains("write"))
+                        ? ModelProgressEvent.Kind.EDITING_FILE
+                        : (lower.contains("read") || lower.contains("view"))
+                        ? ModelProgressEvent.Kind.READING_FILE
+                        : ModelProgressEvent.Kind.SEARCHING;
+                String msg = toolName + (rel.isEmpty() ? "" : " " + rel);
+                emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                        kind, truncateProgress(msg, 110), rel, "-> " + msg + "\n", totalChars));
+            } else if (!delta.isEmpty()) {
+                Matcher m = FILE_HEADER_PROGRESS_PATTERN.matcher(delta);
+                String foundFile = "";
+                if (m.find()) {
+                    foundFile = relativizeProgressPath(m.group(1).trim(), workDirPath);
+                    if (!foundFile.isEmpty()) {
+                        emitProgressSafe(listener, ModelProgressEvent.of(
+                                ModelProgressEvent.Kind.EDITING_FILE, "Generating " + foundFile, foundFile, totalChars));
+                    }
+                }
+                emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                        ModelProgressEvent.Kind.WRITING_OUTPUT,
+                        foundFile.isEmpty() ? "Streaming response..." : "Generating " + foundFile,
+                        foundFile,
+                        delta,
+                        totalChars
+                ));
+            }
+        }
+    }
+
+    private static String relativizeProgressPath(String rawPath, String workDirPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return "";
+        }
+        String p = rawPath.trim().replace('\\', '/');
+        if (workDirPath != null && !workDirPath.isBlank()) {
+            String wd = workDirPath.trim().replace('\\', '/');
+            if (wd.endsWith("/")) {
+                wd = wd.substring(0, wd.length() - 1);
+            }
+            if (!wd.isEmpty() && p.startsWith(wd + "/")) {
+                p = p.substring(wd.length() + 1);
+            }
+        }
+        while (p.startsWith("./")) {
+            p = p.substring(2);
+        }
+        return p;
+    }
+
+    private static String firstNonBlank(String... candidates) {
+        if (candidates == null) return "";
+        for (String c : candidates) {
+            if (c != null && !c.isBlank()) {
+                return c.trim();
+            }
+        }
+        return "";
+    }
+
+    private static String truncateProgress(String text, int maxLen) {
+        if (text == null) return "";
+        String t = text.trim();
+        return t.length() <= maxLen ? t : t.substring(0, maxLen - 3) + "...";
     }
 
     private static void enrichPathForGuiApps(Map<String, String> env) {
@@ -1707,7 +2190,170 @@ public final class CliModelClient implements ModelClient {
         if ("agy".equals(canonicalCli)) {
             return parseAgyStreamOrTextOutput(rawStdout);
         }
+        if ("claude".equals(canonicalCli)) {
+            return parseClaudeStreamOrTextOutput(rawStdout);
+        }
         return new ParsedCliOutput(rawStdout == null ? "" : rawStdout.trim(), 0L, 0L, null);
+    }
+
+    /**
+     * Parses Claude Code CLI `--output-format stream-json --verbose` NDJSON events
+     * (system, assistant, stream_event, user, result), extracting the final Markdown response,
+     * thinking blocks, real input/cache/output token usage, and structured errors — while falling
+     * back cleanly to plain text if non-JSON stdout was produced.
+     */
+    public static ParsedCliOutput parseClaudeStreamOrTextOutput(String rawStdout) {
+        if (rawStdout == null || rawStdout.isBlank()) {
+            return new ParsedCliOutput("", "", 0L, 0L, null);
+        }
+        String cleaned = stripAnsiAndControl(rawStdout);
+        if (cleaned.isBlank()) {
+            return new ParsedCliOutput("", "", 0L, 0L, null);
+        }
+
+        boolean sawClaudeEvent = false;
+        List<String> assistantTextParts = new ArrayList<>();
+        List<String> assistantThinkingParts = new ArrayList<>();
+        StringBuilder streamTextDeltas = new StringBuilder();
+        StringBuilder streamThinkingDeltas = new StringBuilder();
+        String finalResultText = "";
+        String resultError = null;
+
+        long maxTurnInputTokens = 0L;
+        long sumTurnOutputTokens = 0L;
+        long resultInputTokens = 0L;
+        long resultOutputTokens = 0L;
+
+        for (String rawLine : cleaned.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            if (!line.startsWith("{")) {
+                int braceIdx = line.indexOf("{\"");
+                if (braceIdx > 0 && line.endsWith("}")) {
+                    line = line.substring(braceIdx);
+                }
+            }
+            if (!line.startsWith("{") || !line.endsWith("}")) {
+                continue;
+            }
+            try {
+                JsonElement parsedEl = JsonParser.parseString(line);
+                if (!parsedEl.isJsonObject()) continue;
+                JsonObject obj = parsedEl.getAsJsonObject();
+                String type = getJsonString(obj, "type").trim().toLowerCase(Locale.ROOT);
+                if (!Set.of("system", "assistant", "user", "result", "stream_event", "error").contains(type)) {
+                    continue;
+                }
+                sawClaudeEvent = true;
+
+                if ("assistant".equals(type) && obj.has("message") && obj.get("message").isJsonObject()) {
+                    JsonObject msg = obj.getAsJsonObject("message");
+                    if (msg.has("content") && msg.get("content").isJsonArray()) {
+                        for (JsonElement item : msg.getAsJsonArray("content")) {
+                            if (!item.isJsonObject()) continue;
+                            JsonObject block = item.getAsJsonObject();
+                            String bType = getJsonString(block, "type").trim().toLowerCase(Locale.ROOT);
+                            if ("text".equals(bType)) {
+                                String t = getJsonString(block, "text").trim();
+                                if (!t.isEmpty()) {
+                                    assistantTextParts.add(t);
+                                }
+                            } else if ("thinking".equals(bType)) {
+                                String th = getJsonString(block, "thinking").trim();
+                                if (!th.isEmpty()) {
+                                    assistantThinkingParts.add(th);
+                                }
+                            }
+                        }
+                    }
+                    if (msg.has("usage") && msg.get("usage").isJsonObject()) {
+                        JsonObject u = msg.getAsJsonObject("usage");
+                        maxTurnInputTokens = Math.max(maxTurnInputTokens, extractClaudeUsageInputTokens(u));
+                        sumTurnOutputTokens += Math.max(0L, getJsonLong(u, "output_tokens", 0L));
+                    }
+                } else if ("stream_event".equals(type) && obj.has("event") && obj.get("event").isJsonObject()) {
+                    JsonObject ev = obj.getAsJsonObject("event");
+                    if (ev.has("delta") && ev.get("delta").isJsonObject()) {
+                        JsonObject delta = ev.getAsJsonObject("delta");
+                        String dType = getJsonString(delta, "type");
+                        if ("text_delta".equals(dType)) {
+                            streamTextDeltas.append(getJsonString(delta, "text"));
+                        } else if ("thinking_delta".equals(dType)) {
+                            streamThinkingDeltas.append(getJsonString(delta, "thinking"));
+                        }
+                    }
+                } else if ("result".equals(type)) {
+                    boolean isError = obj.has("is_error") && obj.get("is_error").isJsonPrimitive()
+                            && obj.get("is_error").getAsBoolean();
+                    String subtype = getJsonString(obj, "subtype").trim();
+                    String resText = getJsonString(obj, "result").trim();
+                    if (isError || subtype.toLowerCase(Locale.ROOT).startsWith("error")) {
+                        if (!resText.isEmpty()) {
+                            resultError = resText;
+                        } else if (obj.has("errors") && obj.get("errors").isJsonArray()) {
+                            List<String> errs = new ArrayList<>();
+                            for (JsonElement eEl : obj.getAsJsonArray("errors")) {
+                                String es = extractAgyErrorText(eEl);
+                                if (!es.isBlank()) errs.add(es);
+                            }
+                            if (!errs.isEmpty()) {
+                                resultError = String.join("; ", errs);
+                            }
+                        }
+                        if ((resultError == null || resultError.isBlank()) && !subtype.isEmpty()) {
+                            resultError = "Claude CLI finished with " + subtype;
+                        }
+                    } else if (!resText.isEmpty()) {
+                        finalResultText = resText;
+                    }
+                    if (obj.has("usage") && obj.get("usage").isJsonObject()) {
+                        JsonObject u = obj.getAsJsonObject("usage");
+                        resultInputTokens = extractClaudeUsageInputTokens(u);
+                        resultOutputTokens = Math.max(0L, getJsonLong(u, "output_tokens", 0L));
+                    }
+                } else if ("error".equals(type)) {
+                    String err = extractAgyErrorText(obj.has("error") ? obj.get("error") : obj.get("message"));
+                    if (!err.isBlank()) {
+                        resultError = err;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (!sawClaudeEvent) {
+            return new ParsedCliOutput(cleaned.trim(), "", 0L, 0L, null);
+        }
+
+        String joinedAssistant = assistantTextParts.isEmpty()
+                ? streamTextDeltas.toString().trim()
+                : String.join("\n\n", assistantTextParts);
+        String thinking = assistantThinkingParts.isEmpty()
+                ? streamThinkingDeltas.toString().trim()
+                : String.join("\n\n", assistantThinkingParts);
+
+        String content;
+        if (!finalResultText.isBlank()) {
+            if (!finalResultText.contains("### FILE:") && joinedAssistant.contains("### FILE:")) {
+                content = joinedAssistant;
+            } else {
+                content = finalResultText;
+            }
+        } else {
+            content = joinedAssistant;
+        }
+
+        long inTok = resultInputTokens > 0 ? resultInputTokens : maxTurnInputTokens;
+        long outTok = resultOutputTokens > 0 ? resultOutputTokens : sumTurnOutputTokens;
+        return new ParsedCliOutput(content, thinking, inTok, outTok, resultError);
+    }
+
+    private static long extractClaudeUsageInputTokens(JsonObject usage) {
+        if (usage == null) return 0L;
+        long direct = Math.max(0L, getJsonLong(usage, "input_tokens", 0L));
+        long cacheCreate = Math.max(0L, getJsonLong(usage, "cache_creation_input_tokens", 0L));
+        long cacheRead = Math.max(0L, getJsonLong(usage, "cache_read_input_tokens", 0L));
+        return direct + cacheCreate + cacheRead;
     }
 
     public static ParsedCliOutput parseAgyStreamOrTextOutput(String rawStdout) {

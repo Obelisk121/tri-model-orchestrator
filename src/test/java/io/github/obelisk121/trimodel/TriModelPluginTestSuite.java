@@ -2,10 +2,12 @@ package io.github.obelisk121.trimodel;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.github.obelisk121.trimodel.app.GitWorktreeService;
 import io.github.obelisk121.trimodel.app.SshMountService;
 import io.github.obelisk121.trimodel.app.StudioConfigStore;
 import io.github.obelisk121.trimodel.app.StudioWorkspaceService;
 import io.github.obelisk121.trimodel.app.TriModelStudioServer;
+import io.github.obelisk121.trimodel.app.desktop.CoderExecutionVisualizerPanel;
 import io.github.obelisk121.trimodel.app.desktop.DesktopMarkdownRenderer;
 import io.github.obelisk121.trimodel.app.desktop.DesktopTheme;
 import io.github.obelisk121.trimodel.app.desktop.TriModelDesktopFrame;
@@ -18,6 +20,7 @@ import io.github.obelisk121.trimodel.model.ChatMessage;
 import io.github.obelisk121.trimodel.model.ConnectionMode;
 import io.github.obelisk121.trimodel.model.ContextAttachment;
 import io.github.obelisk121.trimodel.model.GeminiApiStyle;
+import io.github.obelisk121.trimodel.model.ModelProgressEvent;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.ModelRequest;
 import io.github.obelisk121.trimodel.model.ModelResponse;
@@ -94,6 +97,7 @@ public final class TriModelPluginTestSuite {
         runTest("Native Desktop GUI Frame, Icon Renderer, Theme Switch & Live Swing Orchestration", TriModelPluginTestSuite::testNativeDesktopGuiFrameAndMarkdownRenderer);
         runTest("SSH Remote Directory Mount (tar guards, saved profiles, live sshd browse/mount/apply/undo/sync)", TriModelPluginTestSuite::testSshRemoteMountBrowseSyncWriteThroughApplyAndUndo);
         runTest("Approve Output -> Coder Live Execution & File-Change Visualizer (gate, post-run & GUI)", TriModelPluginTestSuite::testApproveOutputAndCoderLiveChangesVisualizer);
+        runTest("Claude stream-json Live Progress, Git Worktree Isolation & File Explorer GUI (Light & Dark)", TriModelPluginTestSuite::testClaudeStreamJsonProgressAndGitWorktreeExplorer);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -2462,6 +2466,296 @@ public final class TriModelPluginTestSuite {
                 });
             }
         }
+    }
+
+    private static void testClaudeStreamJsonProgressAndGitWorktreeExplorer() throws Exception {
+        // 1. Claude CLI stream-json --verbose upgrade + isolated worktree direct-edit permission flags
+        List<String> claudeReadOnly = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CLAUDE, "claude", List.of("-p", "--output-format", "text"),
+                "", List.of("/opt/repo/waypost"), false);
+        int fmtIdx = claudeReadOnly.indexOf("--output-format");
+        assertTrue(fmtIdx >= 0 && "stream-json".equals(claudeReadOnly.get(fmtIdx + 1)),
+                "Claude upgrades --output-format text to stream-json to prevent 360s silent stdout timeouts");
+        assertTrue(claudeReadOnly.contains("--verbose"),
+                "Claude automatically includes --verbose whenever -p and --output-format stream-json are used");
+        assertTrue(claudeReadOnly.contains("--disallowedTools"),
+                "Claude blocks write tools during read-only orchestration");
+
+        List<String> claudeWorktreeWrite = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CLAUDE, "claude", List.of("-p", "--output-format", "text"),
+                "claude-sonnet-5-5", List.of("/opt/repo/waypost-wt"), true);
+        assertTrue(!claudeWorktreeWrite.contains("--disallowedTools"),
+                "Claude removes --disallowedTools inside isolated Git worktrees");
+        int permIdx = claudeWorktreeWrite.indexOf("--permission-mode");
+        assertTrue(permIdx >= 0 && "acceptEdits".equals(claudeWorktreeWrite.get(permIdx + 1)),
+                "Claude sets --permission-mode acceptEdits for isolated Git worktrees");
+        int allowedIdx = claudeWorktreeWrite.indexOf("--allowedTools");
+        assertTrue(allowedIdx >= 0 && claudeWorktreeWrite.get(allowedIdx + 1).contains("Edit")
+                        && claudeWorktreeWrite.get(allowedIdx + 1).contains("Write"),
+                "Claude allows Edit & Write tools inside isolated Git worktrees");
+
+        List<String> codexWorktreeWrite = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.CHATGPT, "codex",
+                List.of("exec", "-s", "read-only", "-"), "gpt-6.3-astra",
+                List.of("/opt/repo/waypost-wt"), true);
+        int sbIdx = codexWorktreeWrite.indexOf("-s");
+        assertTrue(sbIdx >= 0 && "workspace-write".equals(codexWorktreeWrite.get(sbIdx + 1)),
+                "Codex upgrades -s read-only to workspace-write inside isolated Git worktrees");
+
+        // 2. Claude stream-json NDJSON parser + live ModelProgressEvent extraction
+        String claudeNdjson = """
+                {"type":"system","subtype":"init","session_id":"c1","model":"claude-sonnet-5-5"}
+                {"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting session expiry logic in waypost"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/opt/repo/waypost/src/auth/session.ts"}}],"usage":{"input_tokens":400,"cache_read_input_tokens":1600,"output_tokens":45}}}
+                {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/opt/repo/waypost/src/auth/session.ts"}}],"usage":{"input_tokens":420,"cache_read_input_tokens":1800,"output_tokens":80}}}
+                {"type":"assistant","message":{"content":[{"type":"text","text":"Updated `src/auth/session.ts` with token expiry validation."}],"usage":{"input_tokens":450,"cache_read_input_tokens":1900,"output_tokens":55}}}
+                {"type":"result","subtype":"success","is_error":false,"result":"Updated `src/auth/session.ts` with token expiry validation.","usage":{"input_tokens":450,"cache_creation_input_tokens":100,"cache_read_input_tokens":1900,"output_tokens":180}}
+                """;
+        CliModelClient.ParsedCliOutput parsedClaude = CliModelClient.parseClaudeStreamOrTextOutput(claudeNdjson);
+        assertEquals("Updated `src/auth/session.ts` with token expiry validation.", parsedClaude.content(),
+                "Claude stream-json extracts final result text");
+        assertEquals("Inspecting session expiry logic in waypost", parsedClaude.thinking(),
+                "Claude stream-json extracts thinking trace");
+        assertEquals(2450L, parsedClaude.inputTokens(),
+                "Claude stream-json sums direct + cache_creation + cache_read input tokens");
+        assertEquals(180L, parsedClaude.outputTokens(),
+                "Claude stream-json extracts output tokens");
+
+        List<ModelProgressEvent> observed = new ArrayList<>();
+        for (String line : claudeNdjson.split("\\R")) {
+            CliModelClient.observeCliStreamLine("claude", line, false, "/opt/repo/waypost", 1024L, observed::add);
+        }
+        assertTrue(observed.stream().anyMatch(e -> e.kind() == ModelProgressEvent.Kind.READING_FILE
+                        && "src/auth/session.ts".equals(e.filePath())),
+                "Live progress observer emits READING_FILE with relativized path src/auth/session.ts");
+        assertTrue(observed.stream().anyMatch(e -> e.kind() == ModelProgressEvent.Kind.EDITING_FILE
+                        && "src/auth/session.ts".equals(e.filePath())),
+                "Live progress observer emits EDITING_FILE with relativized path src/auth/session.ts");
+
+        // 3. Disabled button styling in DesktopTheme (Light Mode & Dark Mode)
+        javax.swing.JButton lightDisabledPrimary = DesktopTheme.LIGHT.stylePrimaryButton(new javax.swing.JButton("Write Staged"));
+        java.awt.Color enabledBlue = lightDisabledPrimary.getBackground();
+        lightDisabledPrimary.setEnabled(false);
+        assertTrue(!enabledBlue.equals(lightDisabledPrimary.getBackground()),
+                "Light Mode disabled primary button switches from bright blue to muted disabled background");
+
+        // 4. Real temporary Git repository + GitWorktreeService end-to-end isolation, diff, apply-to-main & Undo
+        Path tempRoot = Files.createTempDirectory("trimodel-git-worktree-");
+        Path repoDir = Files.createDirectories(tempRoot.resolve("waypost"));
+        Path worktreesDir = Files.createDirectories(tempRoot.resolve("worktrees"));
+        Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+
+        try {
+            runGitForTest(repoDir, "init");
+            runGitForTest(repoDir, "config", "user.email", "dev@waypost.test");
+            runGitForTest(repoDir, "config", "user.name", "Waypost Dev");
+
+            Files.createDirectories(repoDir.resolve("src/auth"));
+            String origRouter = "export function route(path: string): string {\n  return path.trim() || '/';\n}\n";
+            String origSession = "export function isSessionValid(expMs: number, nowMs: number): boolean {\n  return expMs > nowMs;\n}\n";
+            String origReadme = "# Waypost Service\n\nEdge routing & session gateway.\n";
+            Files.writeString(repoDir.resolve("src/router.ts"), origRouter, StandardCharsets.UTF_8);
+            Files.writeString(repoDir.resolve("src/auth/session.ts"), origSession, StandardCharsets.UTF_8);
+            Files.writeString(repoDir.resolve("README.md"), origReadme, StandardCharsets.UTF_8);
+
+            runGitForTest(repoDir, "add", ".");
+            runGitForTest(repoDir, "commit", "-m", "Initial commit");
+
+            StudioWorkspaceService wsService = new StudioWorkspaceService();
+            GitWorktreeService wtService = new GitWorktreeService(worktreesDir);
+
+            GitWorktreeService.RepoStatus mainSt = wtService.inspectRepository(repoDir.toString());
+            assertTrue(mainSt.isGitRepo(), "waypost detected as Git repository");
+            assertTrue(!mainSt.isLinkedWorktree(), "Primary repoDir is main checkout");
+
+            GitWorktreeService.CreateWorktreeResult createRes =
+                    wtService.createWorktree(repoDir.toString(), "ai/session-skew-guard");
+            assertTrue(createRes.success() && createRes.worktree() != null,
+                    "Created isolated Git worktree: " + createRes.message());
+            Path wtPath = Path.of(createRes.worktree().path());
+            assertTrue(Files.isDirectory(wtPath), "Isolated worktree directory exists on disk");
+            assertEquals("ai/session-skew-guard", createRes.worktree().branch(), "Worktree branch name");
+
+            // Modify session.ts and create session.test.ts inside the isolated worktree
+            String updatedSession = "export function isSessionValid(expMs: number, nowMs: number, skewMs = 5000): boolean {\n"
+                    + "  if (!Number.isFinite(expMs) || !Number.isFinite(nowMs)) return false;\n"
+                    + "  return expMs > (nowMs + skewMs);\n"
+                    + "}\n";
+            String newSessionTest = "import { isSessionValid } from './session';\n\n"
+                    + "if (!isSessionValid(20_000, 10_000)) throw new Error('expected valid');\n";
+            Files.writeString(wtPath.resolve("src/auth/session.ts"), updatedSession, StandardCharsets.UTF_8);
+            Files.writeString(wtPath.resolve("src/auth/session.test.ts"), newSessionTest, StandardCharsets.UTF_8);
+
+            // Main checkout must still have original session.ts and no session.test.ts!
+            assertEquals(origSession, Files.readString(repoDir.resolve("src/auth/session.ts"), StandardCharsets.UTF_8),
+                    "Main checkout untouched while worktree has modifications");
+            assertTrue(!Files.exists(repoDir.resolve("src/auth/session.test.ts")),
+                    "New worktree file does not pollute main checkout");
+
+            List<GitWorktreeService.WorktreeChangeEntry> wtChanges = wtService.collectWorktreeChanges(wtPath.toString());
+            assertEquals(2, wtChanges.size(), "Detected 2 changed files in isolated worktree");
+
+            // Apply worktree -> main (atomic & Undoable!)
+            GitWorktreeService.ApplyWorktreeResult applyMain =
+                    wtService.applyWorktreeChangesToMain(wtPath.toString(), repoDir.toString(), wsService);
+            assertTrue(applyMain.success(), "Applied worktree changes to main: " + applyMain.message());
+            assertEquals(updatedSession, Files.readString(repoDir.resolve("src/auth/session.ts"), StandardCharsets.UTF_8),
+                    "Main checkout received updated session.ts");
+            assertTrue(Files.exists(repoDir.resolve("src/auth/session.test.ts")),
+                    "Main checkout received new session.test.ts");
+
+            // Undo on main restores main back to clean state so GUI test can exercise live worktree run too!
+            StudioWorkspaceService.UndoOutcome undoMain = wsService.undoLastApply();
+            assertTrue(undoMain.success(), "Undid worktree-to-main apply cleanly");
+            assertEquals(origSession, Files.readString(repoDir.resolve("src/auth/session.ts"), StandardCharsets.UTF_8),
+                    "Main checkout restored after Undo");
+            assertEquals(null, wtService.removeWorktree(repoDir.toString(), wtPath.toString()),
+                    "Removed temporary test worktree cleanly");
+
+            // 5. Desktop GUI Coder & Worktree Explorer + Auto-Isolated Worktree + Light & Dark Screenshots
+            if (java.awt.GraphicsEnvironment.isHeadless()) {
+                return;
+            }
+
+            StudioConfigStore cfgStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), repoDir.toString());
+            AtomicReference<ModelRequest> capturedCoderReq = new AtomicReference<>();
+
+            Map<ModelProviderType, ModelClient> guiClients = new EnumMap<>(ModelProviderType.class);
+            guiClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "cli:claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    capturedCoderReq.set(request);
+                    if (request.progressListener() != null) {
+                        request.progressListener().accept(ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.READING_FILE,
+                                "Reading src/auth/session.ts",
+                                "src/auth/session.ts",
+                                "-> Reading src/auth/session.ts\n",
+                                256L
+                        ));
+                        request.progressListener().accept(ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.EDITING_FILE,
+                                "Editing src/auth/session.ts",
+                                "src/auth/session.ts",
+                                "-> Editing src/auth/session.ts\n",
+                                890L
+                        ));
+                    }
+                    String out = "| Action | File Path | Summary |\n|---|---|---|\n"
+                            + "| MODIFY | src/auth/session.ts | Add finite clock-skew guard |\n"
+                            + "| CREATE | src/auth/session.test.ts | Add boundary unit test |\n\n"
+                            + "### FILE: src/auth/session.ts\n```typescript\n" + updatedSession + "```\n"
+                            + "### FILE: src/auth/session.test.ts\n```typescript\n" + newSessionTest + "```";
+                    return ModelResponse.ok(ModelProviderType.CLAUDE, "cli:claude", out, "Checked session clock skew", 640, 210, 85);
+                }
+            });
+            guiClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req -> "VERDICT: APPROVE"));
+            guiClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req -> "Audit ready"));
+
+            final TriModelDesktopFrame[] holder = new TriModelDesktopFrame[1];
+            final int[] initialLoadedFiles = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                TriModelDesktopFrame f = new TriModelDesktopFrame(cfgStore, wsService, null, wtService, () -> guiClients);
+                f.setSize(1380, 860);
+                f.setVisible(true);
+                // Switch to Light Mode (matching user's MacBook Air theme) & open Coder & Worktree tab
+                f.toggleTheme();
+                f.getOutputTabsForTest().setSelectedIndex(TriModelDesktopFrame.CODER_LIVE_TAB_INDEX);
+                CoderExecutionVisualizerPanel viz = f.getCoderVisualizerForTest();
+                initialLoadedFiles[0] = viz.getWorkspaceFileCount();
+                viz.setFocusedRelativePaths(List.of("src/auth/session.ts"));
+                viz.setDirectiveNotes("Add clock-skew validation to isSessionValid and create session.test.ts");
+                holder[0] = f;
+            });
+
+            assertEquals(3, initialLoadedFiles[0],
+                    "Coder & Worktree explorer immediately displays all 3 workspace files before any Coder run");
+
+            // Trigger Coder directly from Coder & Worktree (auto-creates isolated Git worktree!)
+            javax.swing.SwingUtilities.invokeAndWait(() ->
+                    holder[0].handleApprovalAndRunCoder(holder[0].getCoderVisualizerForTest().getDirectiveNotes()));
+
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (System.currentTimeMillis() < deadline) {
+                final boolean[] done = {false};
+                javax.swing.SwingUtilities.invokeAndWait(() -> done[0] = !holder[0].isRunningForTest());
+                if (done[0]) break;
+                Thread.sleep(50);
+            }
+
+            assertTrue(capturedCoderReq.get() != null, "Coder request executed");
+            assertTrue(capturedCoderReq.get().userPrompt().contains("src/auth/session.ts"),
+                    "Focused checked file src/auth/session.ts attached and prioritized in Coder prompt");
+
+            final boolean[] onLinkedWt = {false};
+            final String[] activeWtDir = {""};
+            final int[] opCount = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                CoderExecutionVisualizerPanel viz = holder[0].getCoderVisualizerForTest();
+                onLinkedWt[0] = viz.isActiveLinkedWorktree();
+                activeWtDir[0] = viz.getActiveWorkingDirectory();
+                opCount[0] = viz.getFileOperationCount();
+            });
+            assertTrue(onLinkedWt[0], "Coder automatically isolated edits inside a separate Git worktree");
+            assertEquals(2, opCount[0], "Worktree shows 2 changed files (session.ts + session.test.ts)");
+            assertEquals(origSession, Files.readString(repoDir.resolve("src/auth/session.ts"), StandardCharsets.UTF_8),
+                    "Main checkout waypost/src/auth/session.ts remained untouched while Coder edited isolated worktree");
+            assertEquals(updatedSession.stripTrailing(),
+                    Files.readString(Path.of(activeWtDir[0]).resolve("src/auth/session.ts"), StandardCharsets.UTF_8).stripTrailing(),
+                    "Isolated worktree contains updated src/auth/session.ts");
+
+            String shotDirProp = System.getProperty("trimodel.screenshot.dir", "").trim();
+            if (!shotDirProp.isEmpty()) {
+                Thread.sleep(150);
+                Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(holder[0].getRootPane(), shotDir.resolve("desktop_coder_worktree_light.png")));
+                javax.swing.SwingUtilities.invokeAndWait(() -> holder[0].toggleTheme());
+                Thread.sleep(120);
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(holder[0].getRootPane(), shotDir.resolve("desktop_coder_worktree_dark.png")));
+            }
+
+            // Click 'Apply Worktree -> Main' programmatically and verify main checkout updates cleanly
+            final GitWorktreeService.ApplyWorktreeResult[] appliedToMain = new GitWorktreeService.ApplyWorktreeResult[1];
+            javax.swing.SwingUtilities.invokeAndWait(() ->
+                    appliedToMain[0] = holder[0].getCoderVisualizerForTest().applyActiveWorktreeToMain());
+            assertTrue(appliedToMain[0].success(), "Applied isolated worktree changes back to main checkout");
+            assertEquals(updatedSession.stripTrailing(),
+                    Files.readString(repoDir.resolve("src/auth/session.ts"), StandardCharsets.UTF_8).stripTrailing(),
+                    "Main checkout updated after Apply Worktree -> Main");
+
+            javax.swing.SwingUtilities.invokeAndWait(() -> holder[0].dispose());
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void runGitForTest(Path dir, String... args) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add("git");
+        cmd.add("-C");
+        cmd.add(dir.toString());
+        cmd.addAll(List.of(args));
+        Process p = new ProcessBuilder(cmd).start();
+        assertTrue(p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0,
+                "git command succeeded in test: " + String.join(" ", args));
     }
 
     private static void saveComponentSnapshot(java.awt.Component comp, Path outPng) {

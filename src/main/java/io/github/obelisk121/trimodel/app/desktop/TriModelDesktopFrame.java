@@ -1,5 +1,6 @@
 package io.github.obelisk121.trimodel.app.desktop;
 
+import io.github.obelisk121.trimodel.app.GitWorktreeService;
 import io.github.obelisk121.trimodel.app.SshMountService;
 import io.github.obelisk121.trimodel.app.StudioConfigStore;
 import io.github.obelisk121.trimodel.app.StudioWorkspaceService;
@@ -103,6 +104,7 @@ public final class TriModelDesktopFrame extends JFrame {
     private final StudioConfigStore configStore;
     private final StudioWorkspaceService workspaceService;
     private final SshMountService sshMountService;
+    private final GitWorktreeService gitWorktreeService;
     private final Supplier<Map<ModelProviderType, ModelClient>> customClientSupplier;
 
     private DesktopTheme theme = DesktopTheme.DARK;
@@ -196,7 +198,7 @@ public final class TriModelDesktopFrame extends JFrame {
             StudioConfigStore configStore,
             StudioWorkspaceService workspaceService
     ) {
-        this(configStore, workspaceService, null, null);
+        this(configStore, workspaceService, null, null, null);
     }
 
     public TriModelDesktopFrame(
@@ -204,13 +206,23 @@ public final class TriModelDesktopFrame extends JFrame {
             StudioWorkspaceService workspaceService,
             Supplier<Map<ModelProviderType, ModelClient>> customClientSupplier
     ) {
-        this(configStore, workspaceService, null, customClientSupplier);
+        this(configStore, workspaceService, null, null, customClientSupplier);
     }
 
     public TriModelDesktopFrame(
             StudioConfigStore configStore,
             StudioWorkspaceService workspaceService,
             SshMountService sshMountService,
+            Supplier<Map<ModelProviderType, ModelClient>> customClientSupplier
+    ) {
+        this(configStore, workspaceService, sshMountService, null, customClientSupplier);
+    }
+
+    public TriModelDesktopFrame(
+            StudioConfigStore configStore,
+            StudioWorkspaceService workspaceService,
+            SshMountService sshMountService,
+            GitWorktreeService gitWorktreeService,
             Supplier<Map<ModelProviderType, ModelClient>> customClientSupplier
     ) {
         super("Tri-Model AI Studio — Claude + ChatGPT + Gemini");
@@ -223,6 +235,9 @@ public final class TriModelDesktopFrame extends JFrame {
                 : new SshMountService(configStore.getMountsDirectory()));
         this.sshMountService = resolvedSsh;
         this.workspaceService.setSshMountService(this.sshMountService);
+        this.gitWorktreeService = gitWorktreeService != null
+                ? gitWorktreeService
+                : new GitWorktreeService(configStore.getWorktreesDirectory());
         this.customClientSupplier = customClientSupplier;
         this.previousLocalWorkspaceRoot = configStore.getWorkspaceRoot();
 
@@ -230,6 +245,7 @@ public final class TriModelDesktopFrame extends JFrame {
                 this.theme,
                 configStore.isAutoApplyApprovedCoderChanges()
         );
+        this.coderVisualizerPanel.setServices(this.workspaceService, this.gitWorktreeService, this.sshMountService);
         this.coderVisualizerPanel.setCallbacks(
                 this::handleApprovalAndRunCoder,
                 this::declinePendingApprovalGate,
@@ -240,6 +256,15 @@ public final class TriModelDesktopFrame extends JFrame {
                     configStore.saveToDisk();
                 },
                 () -> workspaceService.getUndoDepth() > 0
+        );
+        this.coderVisualizerPanel.setStopAndStatusCallbacks(
+                this::stopOrchestrationRun,
+                msg -> {
+                    statusLabel.setForeground(theme.statusOk);
+                    statusLabel.setText(msg);
+                    refreshHeaderBadges();
+                },
+                () -> promptArea.getText() != null && !promptArea.getText().trim().isEmpty()
         );
 
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -260,6 +285,7 @@ public final class TriModelDesktopFrame extends JFrame {
         });
 
         rebuildUiForCurrentTheme();
+        this.coderVisualizerPanel.syncMainWorkspaceRoot(configStore.getWorkspaceRoot());
         setContentPane(rootContent);
         setJMenuBar(buildNativeMenuBar());
 
@@ -386,15 +412,43 @@ public final class TriModelDesktopFrame extends JFrame {
         }
 
         JMenu changesMenu = new JMenu("Changes");
-        JMenuItem approveCoderItem = new JMenuItem("Approve Output & Let Coder Make Changes");
+        JMenuItem approveCoderItem = new JMenuItem("Approve Output & Run Coder in Worktree");
         approveCoderItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_G, shortcutMask | InputEvent.SHIFT_DOWN_MASK));
         approveCoderItem.addActionListener(e -> handleApprovalAndRunCoder(coderVisualizerPanel.getDirectiveNotes()));
+        JMenuItem newWorktreeItem = new JMenuItem("Create Isolated Git Worktree...");
+        newWorktreeItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_W, shortcutMask | InputEvent.SHIFT_DOWN_MASK));
+        newWorktreeItem.addActionListener(e -> {
+            outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
+            String suggested = GitWorktreeService.suggestBranchName();
+            String branch = (String) JOptionPane.showInputDialog(
+                    this,
+                    "Enter branch name for isolated Git worktree:",
+                    "Create Isolated Git Worktree",
+                    JOptionPane.PLAIN_MESSAGE,
+                    null,
+                    null,
+                    suggested
+            );
+            if (branch != null && !branch.trim().isEmpty()) {
+                GitWorktreeService.CreateWorktreeResult res = coderVisualizerPanel.createAndSelectWorktree(branch.trim());
+                if (!res.success()) {
+                    JOptionPane.showMessageDialog(this, res.message(), "Git Worktree", JOptionPane.WARNING_MESSAGE);
+                }
+            }
+        });
+        JMenuItem applyWorktreeItem = new JMenuItem("Apply Worktree Changes to Main Checkout");
+        applyWorktreeItem.addActionListener(e -> {
+            coderVisualizerPanel.applyActiveWorktreeToMain();
+            refreshHeaderBadges();
+        });
         JMenuItem applyAllItem = new JMenuItem("Apply All Extracted File Changes");
         applyAllItem.addActionListener(e -> applyAllProposedChanges());
         JMenuItem undoItem = new JMenuItem("Undo Last Apply");
         undoItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_Z, shortcutMask | InputEvent.SHIFT_DOWN_MASK));
         undoItem.addActionListener(e -> undoLastApply());
         changesMenu.add(approveCoderItem);
+        changesMenu.add(newWorktreeItem);
+        changesMenu.add(applyWorktreeItem);
         changesMenu.addSeparator();
         changesMenu.add(applyAllItem);
         changesMenu.add(undoItem);
@@ -518,6 +572,12 @@ public final class TriModelDesktopFrame extends JFrame {
 
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 0));
         left.setOpaque(false);
+
+        for (JComboBox<?> cb : List.of(modeCombo, skillPresetCombo, architectCombo, coderCombo, reviewerCombo, chairCombo)) {
+            cb.updateUI();
+            cb.setBackground(theme.bgInput);
+            cb.setForeground(theme.textPrimary);
+        }
 
         modeCombo.setFont(theme.fontSans);
         modeCombo.setPreferredSize(new Dimension(245, 27));
@@ -779,9 +839,9 @@ public final class TriModelDesktopFrame extends JFrame {
         telemetryLabel.setFont(theme.fontMonoSmall);
         telemetryLabel.setForeground(theme.textMuted);
 
-        approveOutputHeaderBtn = new JButton("✓ Approve → Coder");
+        approveOutputHeaderBtn = new JButton("✓ Send to Coder & Worktree");
         styleGreenApproveHeaderButton(approveOutputHeaderBtn);
-        approveOutputHeaderBtn.setToolTipText("Approve current output and let Coder implement & visualize file changes (Cmd/Ctrl+Shift+G)");
+        approveOutputHeaderBtn.setToolTipText("Send current output to Coder & Worktree to implement file changes (Cmd/Ctrl+Shift+G)");
         approveOutputHeaderBtn.setEnabled(!lastFinalMarkdown.isBlank() || pendingGateFuture != null);
         approveOutputHeaderBtn.addActionListener(e -> handleApprovalAndRunCoder(coderVisualizerPanel.getDirectiveNotes()));
 
@@ -841,7 +901,7 @@ public final class TriModelDesktopFrame extends JFrame {
         northBanners.add(midRunApprovalBanner, BorderLayout.SOUTH);
         pane.add(northBanners, BorderLayout.NORTH);
 
-        // Output Tabs (indices 0..5 preserved; index 6 = Coder Live Visualizer)
+        // Output Tabs (indices 0..5 preserved; index 6 = Coder & Worktree)
         outputTabs = new JTabbedPane();
         outputTabs.setFont(theme.fontSmall.deriveFont(Font.BOLD));
         outputTabs.setBackground(theme.bgElevated);
@@ -860,22 +920,18 @@ public final class TriModelDesktopFrame extends JFrame {
         }
 
         outputTabs.addTab(" Code Changes (0) ", buildChangesAndDiffTab());
-        outputTabs.addTab(" Coder Live ", coderVisualizerPanel);
+        outputTabs.addTab(" Coder & Worktree ", coderVisualizerPanel);
+        outputTabs.addChangeListener(e -> {
+            boolean onCoderTab = outputTabs.getSelectedIndex() == CODER_LIVE_TAB_INDEX;
+            approveOutputHeaderBtn.setVisible(!onCoderTab);
+        });
         pane.add(outputTabs, BorderLayout.CENTER);
         return pane;
     }
 
     private void styleGreenApproveHeaderButton(JButton btn) {
+        theme.styleSuccessButton(btn);
         btn.setFont(theme.fontSmall.deriveFont(Font.BOLD));
-        btn.setBackground(theme.dark ? new Color(0x16A34A) : new Color(0x0D9458));
-        btn.setForeground(Color.WHITE);
-        btn.setFocusPainted(false);
-        btn.setOpaque(true);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(theme.dark ? new Color(0x22C55E) : new Color(0x0A7B48), 1),
-                BorderFactory.createEmptyBorder(4, 10, 4, 10)
-        ));
     }
 
     private JComponent buildChangesAndDiffTab() {
@@ -1168,6 +1224,7 @@ public final class TriModelDesktopFrame extends JFrame {
             attachedRelFiles.clear();
             renderAttachmentChips();
             refreshHeaderBadges();
+            coderVisualizerPanel.syncMainWorkspaceRoot(path);
             recomputeCurrentChangeDiffs();
         }
     }
@@ -1190,6 +1247,7 @@ public final class TriModelDesktopFrame extends JFrame {
             attachedRelFiles.clear();
             renderAttachmentChips();
             refreshHeaderBadges();
+            coderVisualizerPanel.syncMainWorkspaceRoot(active.localMountDir().toString());
             recomputeCurrentChangeDiffs();
             statusLabel.setForeground(theme.statusOk);
             statusLabel.setText("Mounted remote SSH directory: " + active.displayBadge());
@@ -1218,6 +1276,7 @@ public final class TriModelDesktopFrame extends JFrame {
                     statusLabel.setForeground(theme.statusOk);
                     statusLabel.setText(outcome.message());
                     refreshHeaderBadges();
+                    coderVisualizerPanel.refreshWorkspaceExplorer();
                     recomputeCurrentChangeDiffs();
                 } else {
                     statusLabel.setForeground(theme.statusErr);
@@ -1249,6 +1308,7 @@ public final class TriModelDesktopFrame extends JFrame {
         attachedRelFiles.clear();
         renderAttachmentChips();
         refreshHeaderBadges();
+        coderVisualizerPanel.syncMainWorkspaceRoot(configStore.getWorkspaceRoot());
         recomputeCurrentChangeDiffs();
     }
 
@@ -1558,11 +1618,14 @@ public final class TriModelDesktopFrame extends JFrame {
             runProgressBar.setVisible(true);
             runStartMillis = System.currentTimeMillis();
 
+            List<String> focused = coderVisualizerPanel.getFocusedRelativePaths();
+            String effectiveGateNotes = appendFocusFilesDirective(cleanNotes, focused);
+
             ModelProviderType coderType = (ModelProviderType) coderCombo.getSelectedItem();
             String coderName = coderType != null ? coderType.getShortName() : "Coder";
-            coderVisualizerPanel.markApprovedAndCoderStarted(coderName, currentWorkspaceTargetLabel(), cleanNotes);
+            coderVisualizerPanel.markApprovedAndCoderStarted(coderName, currentCoderTargetLabel(), cleanNotes);
             outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
-            gate.complete(OrchestrationEngine.ApprovalDecision.approve(cleanNotes));
+            gate.complete(OrchestrationEngine.ApprovalDecision.approve(effectiveGateNotes));
             return;
         }
 
@@ -1571,8 +1634,18 @@ public final class TriModelDesktopFrame extends JFrame {
         }
         String approvedMd = getActiveApprovableMarkdown();
         if (approvedMd.isBlank()) {
+            // Allow running Coder directly on checked files or workspace instructions without a prior orchestration run
+            String promptText = promptArea.getText() == null ? "" : promptArea.getText().trim();
+            if (!cleanNotes.isEmpty()) {
+                approvedMd = cleanNotes;
+            } else if (!promptText.isEmpty()) {
+                approvedMd = promptText;
+            }
+        }
+        if (approvedMd.isBlank()) {
             statusLabel.setForeground(theme.statusWarn);
-            statusLabel.setText("Run a prompt, audit, or plan first so there is output to approve for Coder.");
+            statusLabel.setText("Enter instructions in 'Coder Instructions:' (or run an audit/plan first) before running Coder.");
+            outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
             return;
         }
         startApprovedCoderPass(approvedMd, cleanNotes);
@@ -1588,6 +1661,58 @@ public final class TriModelDesktopFrame extends JFrame {
         }
     }
 
+    private static String appendFocusFilesDirective(String baseNotes, List<String> focusedFiles) {
+        String base = baseNotes == null ? "" : baseNotes.trim();
+        if (focusedFiles == null || focusedFiles.isEmpty()) {
+            return base;
+        }
+        String focusBlock = "Focus your inspection and modifications strictly on these developer-checked target file(s) "
+                + "(plus direct tests/callers only if required): " + String.join(", ", focusedFiles);
+        return base.isEmpty() ? focusBlock : (base + "\n\n" + focusBlock);
+    }
+
+    private OrchestrationEngine.RunOptions buildCoderRunOptions(
+            Map<ModelProviderType, ModelClient> clients,
+            String targetDir,
+            List<String> focusedRelFiles
+    ) {
+        OrchestrationEngine.RunOptions base = buildCurrentRunOptions(clients, targetDir);
+        if (focusedRelFiles == null || focusedRelFiles.isEmpty() || targetDir == null || targetDir.isBlank()) {
+            return base;
+        }
+        List<ContextAttachment> merged = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String rel : focusedRelFiles) {
+            if (seen.add(rel)) {
+                try {
+                    String code = workspaceService.readWorkspaceFile(targetDir, rel, 65_000);
+                    merged.add(new ContextAttachment(rel, detectLang(rel), code, false, 0, 0, List.of()));
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        for (ContextAttachment existing : base.attachments()) {
+            if (seen.add(existing.relativePath())) {
+                merged.add(existing);
+            }
+        }
+        return new OrchestrationEngine.RunOptions(
+                base.mode(),
+                base.roles(),
+                merged,
+                base.history(),
+                base.maxReviewRounds(),
+                base.councilCrossCritique(),
+                base.maxOutputTokens(),
+                base.timeoutSeconds(),
+                base.customSystemInstructions(),
+                base.agentSkills(),
+                base.workingDirectory(),
+                base.authorizedDirectories(),
+                base.workspaceSummaryMarkdown()
+        );
+    }
+
     private void startApprovedCoderPass(String approvedMarkdown, String developerNotes) {
         Map<ModelProviderType, ModelClient> clients = customClientSupplier != null
                 ? new LinkedHashMap<>(customClientSupplier.get())
@@ -1599,10 +1724,16 @@ public final class TriModelDesktopFrame extends JFrame {
             return;
         }
 
-        String wsRoot = configStore.getWorkspaceRoot();
-        OrchestrationEngine.RunOptions options = buildCurrentRunOptions(clients, wsRoot);
+        // Prepare target directory (automatically creates/switches to an isolated Git worktree if enabled!)
+        String targetDir = coderVisualizerPanel.prepareTargetDirectoryForCoderRun();
+        boolean inLinkedWorktree = coderVisualizerPanel.isActiveLinkedWorktree();
+        List<String> focusedFiles = coderVisualizerPanel.getFocusedRelativePaths();
+        String effectiveNotes = appendFocusFilesDirective(developerNotes, focusedFiles);
+
+        OrchestrationEngine.RunOptions options = buildCoderRunOptions(clients, targetDir, focusedFiles);
         ModelProviderType coderPref = options.roles().getCoder();
         String coderName = coderPref != null ? coderPref.getShortName() : "Coder";
+        String targetLabel = currentCoderTargetLabel();
 
         isRunning = true;
         midPipelineApprovedInThisRun = false;
@@ -1610,7 +1741,7 @@ public final class TriModelDesktopFrame extends JFrame {
         midRunApprovalBanner.setVisible(false);
         cancelFlag = new AtomicBoolean(false);
         runStartMillis = System.currentTimeMillis();
-        activeBannerBase = "Approved Output -> " + coderName + " Implementing Changes";
+        activeBannerBase = coderName + " Implementing Changes (" + targetLabel + ")";
         runProgressBar.setVisible(true);
         stopBtn.setVisible(true);
         runBtn.setEnabled(false);
@@ -1618,11 +1749,12 @@ public final class TriModelDesktopFrame extends JFrame {
         statusLabel.setText(activeBannerBase);
         elapsedTimer.start();
 
-        coderVisualizerPanel.markApprovedAndCoderStarted(coderName, currentWorkspaceTargetLabel(), developerNotes);
+        coderVisualizerPanel.markApprovedAndCoderStarted(coderName, targetLabel, developerNotes);
         outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
 
         final AtomicBoolean thisRunCancel = cancelFlag;
-        final String runWsRoot = wsRoot;
+        final String runTargetDir = targetDir;
+        final boolean allowDirectWorktreeEdits = inLinkedWorktree;
         final String origTask = !lastUserPromptText.isBlank()
                 ? lastUserPromptText
                 : (promptArea.getText() == null ? "" : promptArea.getText().trim());
@@ -1632,7 +1764,7 @@ public final class TriModelDesktopFrame extends JFrame {
             OrchestrationResult result = engine.executeApprovedCoderPass(
                     origTask,
                     approvedMarkdown,
-                    developerNotes,
+                    effectiveNotes,
                     options,
                     new OrchestrationListener() {
                         @Override
@@ -1668,11 +1800,13 @@ public final class TriModelDesktopFrame extends JFrame {
                             });
                         }
                     },
-                    thisRunCancel::get
+                    thisRunCancel::get,
+                    allowDirectWorktreeEdits,
+                    coderVisualizerPanel::onCoderProgressEvent
             );
 
-            List<ProposedChangeEntry> computedChanges = computeChangeEntries(runWsRoot, result.proposedChanges());
-            SwingUtilities.invokeLater(() -> finishOrchestrationOnEdt(result, computedChanges, runWsRoot, coderName, true));
+            List<ProposedChangeEntry> computedChanges = computeChangeEntries(runTargetDir, result.proposedChanges());
+            SwingUtilities.invokeLater(() -> finishOrchestrationOnEdt(result, computedChanges, runTargetDir, coderName, true));
         }, "TriModelDesktop-ApprovedCoder");
         worker.setDaemon(true);
         worker.start();
@@ -1704,6 +1838,19 @@ public final class TriModelDesktopFrame extends JFrame {
             }
         }
         return lastFinalMarkdown == null ? "" : lastFinalMarkdown;
+    }
+
+    private String currentCoderTargetLabel() {
+        if (coderVisualizerPanel.isActiveLinkedWorktree()) {
+            String wtDir = coderVisualizerPanel.getActiveWorkingDirectory();
+            GitWorktreeService.RepoStatus st = gitWorktreeService.inspectRepository(wtDir);
+            if (st.isGitRepo() && !st.branch().isBlank()) {
+                return "Worktree: " + st.branch();
+            }
+            Path p = Path.of(wtDir);
+            return "Worktree: " + (p.getFileName() != null ? p.getFileName() : wtDir);
+        }
+        return currentWorkspaceTargetLabel();
     }
 
     private String currentWorkspaceTargetLabel() {
@@ -1908,9 +2055,13 @@ public final class TriModelDesktopFrame extends JFrame {
             }
         }
 
-        String targetBadge = currentWorkspaceTargetLabel();
-        boolean canWriteWs = !wsRoot.isBlank() && workspaceService.validateWorkspaceRoot(wsRoot) == null;
-        boolean autoWrite = coderVisualizerPanel.isAutoApplySelected() && canWriteWs && !writeReqs.isEmpty();
+        boolean writingToLinkedWorktree = coderVisualizerPanel.isActiveLinkedWorktree()
+                && wsRoot != null && wsRoot.equals(coderVisualizerPanel.getActiveWorkingDirectory());
+        String targetBadge = writingToLinkedWorktree ? currentCoderTargetLabel() : currentWorkspaceTargetLabel();
+        boolean canWriteWs = wsRoot != null && !wsRoot.isBlank() && workspaceService.validateWorkspaceRoot(wsRoot) == null;
+        // Inside an isolated Git worktree, always write extracted ### FILE: blocks into the worktree so git diff shows them!
+        boolean autoWrite = (writingToLinkedWorktree || coderVisualizerPanel.isAutoApplySelected())
+                && canWriteWs && !writeReqs.isEmpty();
 
         StudioWorkspaceService.ApplyOutcome applyOut = null;
         if (autoWrite) {
@@ -1945,7 +2096,7 @@ public final class TriModelDesktopFrame extends JFrame {
 
         if (applyOut != null && applyOut.success()) {
             statusLabel.setForeground(theme.statusOk);
-            statusLabel.setText("Coder applied " + applyOut.appliedFiles().size() + " approved file change(s) to " + targetBadge);
+            statusLabel.setText("Coder updated " + applyOut.appliedFiles().size() + " file(s) in " + targetBadge);
             recomputeCurrentChangeDiffs();
         }
     }
@@ -1954,20 +2105,20 @@ public final class TriModelDesktopFrame extends JFrame {
         if (stagedVisualizerChanges.isEmpty()) {
             return;
         }
-        String wsRoot = configStore.getWorkspaceRoot();
-        if (wsRoot.isBlank()) {
+        String targetRoot = coderVisualizerPanel.getActiveWorkingDirectory();
+        if (targetRoot.isBlank()) {
             chooseWorkspaceFolderDialog();
-            wsRoot = configStore.getWorkspaceRoot();
-            if (wsRoot.isBlank()) return;
+            targetRoot = coderVisualizerPanel.getActiveWorkingDirectory();
+            if (targetRoot.isBlank()) return;
         }
-        List<ProposedChangeEntry> preApply = computeChangeEntries(wsRoot, stagedVisualizerChanges);
+        List<ProposedChangeEntry> preApply = computeChangeEntries(targetRoot, stagedVisualizerChanges);
         ModelProviderType coderType = (ModelProviderType) coderCombo.getSelectedItem();
         String coderName = coderType != null ? coderType.getShortName() : "Coder";
 
         boolean prevAuto = coderVisualizerPanel.isAutoApplySelected();
         coderVisualizerPanel.setAutoApplySelected(true);
         try {
-            visualizeAndApplyApprovedChanges(coderName, preApply, wsRoot);
+            visualizeAndApplyApprovedChanges(coderName, preApply, targetRoot);
         } finally {
             coderVisualizerPanel.setAutoApplySelected(prevAuto);
         }

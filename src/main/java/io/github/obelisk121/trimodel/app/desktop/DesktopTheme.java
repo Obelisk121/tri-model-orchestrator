@@ -222,6 +222,7 @@ public final class DesktopTheme {
         UIManager.put("ToolTip.background", bgAlt);
         UIManager.put("ToolTip.foreground", fg);
         UIManager.put("Button.select", new ColorUIResource(bgHover));
+        UIManager.put("Button.disabledText", new ColorUIResource(textMuted));
     }
 
     public Color providerAccent(ModelProviderType type) {
@@ -246,62 +247,102 @@ public final class DesktopTheme {
 
     public JButton stylePrimaryButton(JButton btn) {
         btn.setFont(fontSansBold);
-        btn.setBackground(accentPrimary);
-        btn.setForeground(textOnAccent);
-        btn.setOpaque(true);
-        btn.setContentAreaFilled(true);
-        btn.setFocusPainted(false);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createCompoundBorder(
+        Border enabledBorder = BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(accentPrimary.darker(), 1),
                 BorderFactory.createEmptyBorder(6, 14, 6, 14)
-        ));
-        return btn;
+        );
+        Border disabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderDefault, 1),
+                BorderFactory.createEmptyBorder(6, 14, 6, 14)
+        );
+        return bindEnabledAwareButtonColors(btn, accentPrimary, textOnAccent, enabledBorder, disabledBorder);
+    }
+
+    public JButton styleSuccessButton(JButton btn) {
+        btn.setFont(fontSansBold);
+        Color okBg = dark ? new Color(0x16A34A) : new Color(0x0D9458);
+        Color okBorder = dark ? new Color(0x22C55E) : new Color(0x0A7B48);
+        Border enabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(okBorder, 1),
+                BorderFactory.createEmptyBorder(6, 13, 6, 13)
+        );
+        Border disabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderDefault, 1),
+                BorderFactory.createEmptyBorder(6, 13, 6, 13)
+        );
+        return bindEnabledAwareButtonColors(btn, okBg, Color.WHITE, enabledBorder, disabledBorder);
     }
 
     public JButton styleSecondaryButton(JButton btn) {
         btn.setFont(fontSans);
-        btn.setBackground(bgElevated);
-        btn.setForeground(textPrimary);
-        btn.setOpaque(true);
-        btn.setContentAreaFilled(true);
-        btn.setFocusPainted(false);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createCompoundBorder(
+        Border enabledBorder = BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(borderDefault, 1),
                 BorderFactory.createEmptyBorder(5, 11, 5, 11)
-        ));
-        return btn;
+        );
+        Border disabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderSubtle, 1),
+                BorderFactory.createEmptyBorder(5, 11, 5, 11)
+        );
+        return bindEnabledAwareButtonColors(btn, bgElevated, textPrimary, enabledBorder, disabledBorder);
     }
 
     public JButton styleCompactButton(JButton btn) {
         btn.setFont(fontSmall);
-        btn.setBackground(bgElevated);
-        btn.setForeground(textSecondary);
-        btn.setOpaque(true);
-        btn.setContentAreaFilled(true);
-        btn.setFocusPainted(false);
         btn.setMargin(new Insets(3, 8, 3, 8));
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createCompoundBorder(
+        Border enabledBorder = BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(borderSubtle, 1),
                 BorderFactory.createEmptyBorder(3, 8, 3, 8)
-        ));
-        return btn;
+        );
+        return bindEnabledAwareButtonColors(btn, bgElevated, textSecondary, enabledBorder, enabledBorder);
     }
 
     public JButton styleDangerButton(JButton btn) {
         btn.setFont(fontSansBold);
-        btn.setBackground(dark ? new Color(0x3B181E) : new Color(0xFEE2E2));
-        btn.setForeground(statusErr);
+        Color errBg = dark ? new Color(0x3B181E) : new Color(0xFEE2E2);
+        Border enabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(statusErr, 1),
+                BorderFactory.createEmptyBorder(6, 13, 6, 13)
+        );
+        Border disabledBorder = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderSubtle, 1),
+                BorderFactory.createEmptyBorder(6, 13, 6, 13)
+        );
+        return bindEnabledAwareButtonColors(btn, errBg, statusErr, enabledBorder, disabledBorder);
+    }
+
+    private JButton bindEnabledAwareButtonColors(
+            JButton btn,
+            Color enabledBg,
+            Color enabledFg,
+            Border enabledBorder,
+            Border disabledBorder
+    ) {
         btn.setOpaque(true);
         btn.setContentAreaFilled(true);
         btn.setFocusPainted(false);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(statusErr, 1),
-                BorderFactory.createEmptyBorder(6, 13, 6, 13)
-        ));
+        Object existing = btn.getClientProperty("trimodel.enabledListener");
+        if (existing instanceof java.beans.PropertyChangeListener pcl) {
+            btn.removePropertyChangeListener("enabled", pcl);
+        }
+        Color disabledBg = dark ? new Color(0x191E29) : new Color(0xE9EEF6);
+        Color disabledFg = textMuted;
+        Runnable applyColors = () -> {
+            if (btn.isEnabled()) {
+                btn.setBackground(enabledBg);
+                btn.setForeground(enabledFg);
+                btn.setBorder(enabledBorder);
+                btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            } else {
+                btn.setBackground(disabledBg);
+                btn.setForeground(disabledFg);
+                btn.setBorder(disabledBorder);
+                btn.setCursor(Cursor.getDefaultCursor());
+            }
+        };
+        java.beans.PropertyChangeListener listener = evt -> applyColors.run();
+        btn.putClientProperty("trimodel.enabledListener", listener);
+        btn.addPropertyChangeListener("enabled", listener);
+        applyColors.run();
         return btn;
     }
 

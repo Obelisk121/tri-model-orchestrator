@@ -64,7 +64,10 @@ public final class StudioWorkspaceService {
     ) {
     }
 
-    public record FileWriteRequest(String relativePath, String content) {
+    public record FileWriteRequest(String relativePath, String content, boolean delete) {
+        public FileWriteRequest(String relativePath, String content) {
+            this(relativePath, content, false);
+        }
     }
 
     public record ApplyOutcome(boolean success, List<String> appliedFiles, int undoDepth, String error) {
@@ -231,6 +234,10 @@ public final class StudioWorkspaceService {
                     if (Files.isSymbolicLink(file) || !attrs.isRegularFile()) {
                         return FileVisitResult.CONTINUE;
                     }
+                    String fileName = file.getFileName() != null ? file.getFileName().toString() : "";
+                    if (".git".equals(fileName) || ".DS_Store".equals(fileName)) {
+                        return FileVisitResult.CONTINUE;
+                    }
                     if (attrs.size() > 512_000 || isSecretOrBinaryFile(file)) {
                         return FileVisitResult.CONTINUE;
                     }
@@ -321,7 +328,7 @@ public final class StudioWorkspaceService {
             return new ApplyOutcome(false, List.of(), undoStack.size(), e.getMessage());
         }
 
-        record ValidatedTarget(String relPath, Path path, String content) {
+        record ValidatedTarget(String relPath, Path path, String content, boolean delete) {
         }
         List<ValidatedTarget> targets = new ArrayList<>();
         String userHome = System.getProperty("user.home", "");
@@ -344,7 +351,7 @@ public final class StudioWorkspaceService {
                     return new ApplyOutcome(false, List.of(), undoStack.size(),
                             "Target path is an existing directory: " + cleanRel);
                 }
-                targets.add(new ValidatedTarget(cleanRel, target, req.content() == null ? "" : req.content()));
+                targets.add(new ValidatedTarget(cleanRel, target, req.content() == null ? "" : req.content(), req.delete()));
             } catch (IOException e) {
                 return new ApplyOutcome(false, List.of(), undoStack.size(), e.getMessage());
             }
@@ -359,14 +366,20 @@ public final class StudioWorkspaceService {
                 byte[] prev = existed ? Files.readAllBytes(t.path()) : null;
                 backups.add(new FileBackup(t.path(), existed, prev, t.relPath()));
 
-                Path parent = t.path().getParent();
-                if (parent != null) {
-                    Files.createDirectories(parent);
+                if (t.delete()) {
+                    Files.deleteIfExists(t.path());
+                    applied.add(t.relPath());
+                    remoteWrites.add(new SshMountService.RemoteWriteItem(t.relPath(), null, true));
+                } else {
+                    Path parent = t.path().getParent();
+                    if (parent != null) {
+                        Files.createDirectories(parent);
+                    }
+                    byte[] newBytes = t.content().getBytes(StandardCharsets.UTF_8);
+                    Files.write(t.path(), newBytes);
+                    applied.add(t.relPath());
+                    remoteWrites.add(new SshMountService.RemoteWriteItem(t.relPath(), newBytes, false));
                 }
-                byte[] newBytes = t.content().getBytes(StandardCharsets.UTF_8);
-                Files.write(t.path(), newBytes);
-                applied.add(t.relPath());
-                remoteWrites.add(new SshMountService.RemoteWriteItem(t.relPath(), newBytes, false));
             }
             if (sshMountService != null && sshMountService.isMountedWorkspace(root.toString())) {
                 sshMountService.pushChangesToRemoteIfMirrored(root.toString(), remoteWrites);
@@ -433,6 +446,43 @@ public final class StudioWorkspaceService {
             return new UndoOutcome(false, restored, undoStack.size(), String.join("; ", errors));
         }
         return new UndoOutcome(true, restored, undoStack.size(), null);
+    }
+
+    public static FileDiffResult computeContentDiff(
+            String relativePath,
+            boolean existedBefore,
+            String baselineContent,
+            String proposedContent
+    ) {
+        String cleanRel = sanitizeRelativePath(relativePath);
+        if (cleanRel == null) {
+            return new FileDiffResult(relativePath == null ? "" : relativePath, existedBefore, false, 0, 0, "",
+                    List.of(), "Unsafe or missing relative file path.");
+        }
+        String original = normalizeNewlines(baselineContent == null ? "" : baselineContent);
+        String proposed = normalizeNewlines(proposedContent == null ? "" : proposedContent);
+        if (existedBefore && original.equals(proposed)) {
+            return new FileDiffResult(cleanRel, true, true, 0, 0,
+                    "--- a/" + cleanRel + "\n+++ b/" + cleanRel + "\n(No changes — identical to baseline)",
+                    List.of(), null);
+        }
+        String[] oldLines = existedBefore && !original.isEmpty() ? splitKeepTrailing(original) : new String[0];
+        String[] newLines = !proposed.isEmpty() ? splitKeepTrailing(proposed) : new String[0];
+        return buildStructuredDiff(cleanRel, existedBefore, oldLines, newLines);
+    }
+
+    public static boolean isSensitiveOrBinaryPath(Path file) {
+        if (file == null) return true;
+        if (Files.isRegularFile(file)) {
+            return isSecretOrBinaryFile(file);
+        }
+        String name = file.getFileName() != null ? file.getFileName().toString() : "";
+        if (isSecretFileName(name)) {
+            return true;
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        return dot >= 0 && BINARY_EXTS.contains(lower.substring(dot));
     }
 
     private static FileDiffResult buildStructuredDiff(
