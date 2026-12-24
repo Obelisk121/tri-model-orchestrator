@@ -49,7 +49,12 @@ tasks {
         group = "verification"
         description = "Runs the Tri-Model AI Orchestrator automated test suite."
         dependsOn("testClasses")
-        classpath = sourceSets.getByName("test").runtimeClasspath
+        classpath = files(
+            sourceSets.getByName("test").output,
+            sourceSets.getByName("main").output,
+            sourceSets.getByName("test").compileClasspath,
+            sourceSets.getByName("test").runtimeClasspath
+        )
         mainClass.set("io.github.obelisk121.trimodel.TriModelPluginTestSuite")
     }
 }
