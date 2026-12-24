@@ -1,12 +1,14 @@
 package io.github.obelisk121.trimodel.ide;
 
-import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerImpl;
 import com.intellij.codeInsight.daemon.impl.HighlightInfo;
 import com.intellij.lang.annotation.HighlightSeverity;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.SelectionModel;
+import com.intellij.openapi.editor.impl.DocumentMarkupModel;
+import com.intellij.openapi.editor.markup.MarkupModel;
+import com.intellij.openapi.editor.markup.RangeHighlighter;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.project.Project;
@@ -18,6 +20,8 @@ import io.github.obelisk121.trimodel.model.ContextAttachment;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -120,16 +124,26 @@ public final class IdeContextService {
     private static List<String> collectDiagnostics(Project project, Document doc) {
         List<String> out = new ArrayList<>();
         try {
-            List<HighlightInfo> highlights = DaemonCodeAnalyzerImpl.getHighlights(doc, HighlightSeverity.WARNING, project);
-            for (HighlightInfo info : highlights) {
+            MarkupModel markupModel = DocumentMarkupModel.forDocument(doc, project, false);
+            if (markupModel == null) {
+                return out;
+            }
+            RangeHighlighter[] highlighters = markupModel.getAllHighlighters();
+            Arrays.sort(highlighters, Comparator.comparingInt(RangeHighlighter::getStartOffset));
+            for (RangeHighlighter highlighter : highlighters) {
                 if (out.size() >= MAX_DIAGNOSTICS) break;
+                if (highlighter == null || !highlighter.isValid()) continue;
+                HighlightInfo info = HighlightInfo.fromRangeHighlighter(highlighter);
+                if (info == null) continue;
+                HighlightSeverity sev = info.getSeverity();
+                if (sev.compareTo(HighlightSeverity.WARNING) < 0) continue;
                 String desc = info.getDescription();
                 if (desc == null || desc.isBlank()) continue;
-                int line = info.startOffset >= 0 && info.startOffset <= doc.getTextLength()
-                        ? doc.getLineNumber(info.startOffset) + 1
+                int offset = highlighter.getStartOffset();
+                int line = offset >= 0 && offset <= doc.getTextLength()
+                        ? doc.getLineNumber(offset) + 1
                         : 1;
-                String severity = info.getSeverity() != null ? info.getSeverity().getName() : "WARNING";
-                out.add("Line " + line + " [" + severity + "]: " + desc.trim());
+                out.add("Line " + line + " [" + sev.getName() + "]: " + desc.trim());
             }
         } catch (Exception ignored) {
             // Daemon highlights may be unavailable during dumb mode
