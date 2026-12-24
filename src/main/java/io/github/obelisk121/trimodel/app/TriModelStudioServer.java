@@ -201,6 +201,10 @@ public final class TriModelStudioServer implements AutoCloseable {
         return "http://" + displayHost + ":" + getBoundPort();
     }
 
+    public String getLaunchUrl() {
+        return getBaseUrl() + "/?token=" + csrfToken;
+    }
+
     public String getCsrfToken() {
         return csrfToken;
     }
@@ -221,6 +225,10 @@ public final class TriModelStudioServer implements AutoCloseable {
     }
 
     private void handleStatic(HttpExchange ex) throws IOException {
+        if (!isAllowedHostHeader(ex)) {
+            sendJsonError(ex, 403, "Forbidden: local web server accepts only localhost / 127.0.0.1 Host headers.");
+            return;
+        }
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod()) && !"HEAD".equalsIgnoreCase(ex.getRequestMethod())) {
             sendJsonError(ex, 405, "Method not allowed");
             return;
@@ -245,8 +253,13 @@ public final class TriModelStudioServer implements AutoCloseable {
         }
 
         if ("index.html".equals(rel)) {
+            boolean validLaunchToken = hasValidBootstrapToken(ex);
+            if (validLaunchToken) {
+                ex.getResponseHeaders().add("Set-Cookie",
+                        "trimodel_session=" + csrfToken + "; Path=/; HttpOnly; SameSite=Strict");
+            }
             String html = new String(content, StandardCharsets.UTF_8)
-                    .replace("__TRIMODEL_CSRF_TOKEN__", csrfToken);
+                    .replace("__TRIMODEL_CSRF_TOKEN__", validLaunchToken ? csrfToken : "");
             content = html.getBytes(StandardCharsets.UTF_8);
         }
 
@@ -260,6 +273,7 @@ public final class TriModelStudioServer implements AutoCloseable {
         ex.getResponseHeaders().set("Content-Type", contentType);
         ex.getResponseHeaders().set("Cache-Control", "no-store");
         ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        ex.getResponseHeaders().set("X-Frame-Options", "DENY");
 
         if ("HEAD".equalsIgnoreCase(ex.getRequestMethod())) {
             ex.sendResponseHeaders(200, -1);
@@ -395,6 +409,9 @@ public final class TriModelStudioServer implements AutoCloseable {
 
             drainRequestBodyQuietly(ex);
             sendJsonError(ex, 404, "Unknown API endpoint: " + method + " " + path);
+        } catch (SecurityException se) {
+            drainRequestBodyQuietly(ex);
+            sendJsonError(ex, 403, se.getMessage());
         } catch (Exception e) {
             drainRequestBodyQuietly(ex);
             sendJsonError(ex, 500, "Internal Studio server error: " + e.getMessage());
@@ -411,40 +428,75 @@ public final class TriModelStudioServer implements AutoCloseable {
     }
 
     private boolean isAuthorizedRequest(HttpExchange ex) {
+        if (!isAllowedHostHeader(ex) || !isAllowedOrigin(ex)) {
+            return false;
+        }
         String headerToken = ex.getRequestHeaders().getFirst("X-TriModel-Token");
-        if (csrfToken.equals(headerToken)) {
-            return isAllowedOrigin(ex);
+        if (constantTimeEquals(csrfToken, headerToken)) {
+            return true;
         }
         Map<String, String> query = parseQuery(ex.getRequestURI());
-        if (csrfToken.equals(query.get("token"))) {
-            return isAllowedOrigin(ex);
+        return constantTimeEquals(csrfToken, query.get("token"));
+    }
+
+    private boolean hasValidBootstrapToken(HttpExchange ex) {
+        if (!isAllowedHostHeader(ex)) {
+            return false;
+        }
+        String headerToken = ex.getRequestHeaders().getFirst("X-TriModel-Token");
+        if (constantTimeEquals(csrfToken, headerToken)) {
+            return true;
+        }
+        Map<String, String> query = parseQuery(ex.getRequestURI());
+        if (constantTimeEquals(csrfToken, query.get("token"))) {
+            return true;
+        }
+        List<String> cookies = ex.getRequestHeaders().get("Cookie");
+        if (cookies != null) {
+            for (String cookieHeader : cookies) {
+                if (cookieHeader == null) continue;
+                for (String part : cookieHeader.split(";")) {
+                    String kv = part.trim();
+                    if (kv.startsWith("trimodel_session=")) {
+                        String val = kv.substring("trimodel_session=".length()).trim();
+                        if (constantTimeEquals(csrfToken, val)) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         return false;
     }
 
+    private static boolean constantTimeEquals(String expected, String provided) {
+        if (expected == null || provided == null || provided.isBlank()) {
+            return false;
+        }
+        return java.security.MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                provided.trim().getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private static boolean isAllowedHostHeader(HttpExchange ex) {
+        String rawHost = ex.getRequestHeaders().getFirst("Host");
+        String hostOnly = stripPort(rawHost);
+        return HttpTransport.isLoopbackHost(hostOnly);
+    }
+
     private static boolean isAllowedOrigin(HttpExchange ex) {
         String origin = ex.getRequestHeaders().getFirst("Origin");
-        if (origin == null || origin.isBlank() || "null".equalsIgnoreCase(origin.trim())) {
+        if (origin == null || origin.isBlank()) {
             return true;
+        }
+        // Sandboxed cross-site iframes send "Origin: null" — never trust it
+        if ("null".equalsIgnoreCase(origin.trim())) {
+            return false;
         }
         try {
             URI u = URI.create(origin.trim());
-            String h = u.getHost();
-            if (h == null || h.isBlank()) {
-                return false;
-            }
-            if ("localhost".equalsIgnoreCase(h)
-                    || "127.0.0.1".equals(h)
-                    || "::1".equalsIgnoreCase(h)
-                    || "[::1]".equalsIgnoreCase(h)) {
-                return true;
-            }
-            String reqHost = stripPort(ex.getRequestHeaders().getFirst("Host"));
-            if (!reqHost.isEmpty() && h.equalsIgnoreCase(reqHost)) {
-                return true;
-            }
-            String fwdHost = stripPort(ex.getRequestHeaders().getFirst("X-Forwarded-Host"));
-            return !fwdHost.isEmpty() && h.equalsIgnoreCase(fwdHost);
+            return HttpTransport.isLoopbackHost(u.getHost());
         } catch (Exception e) {
             return false;
         }
@@ -1175,6 +1227,9 @@ public final class TriModelStudioServer implements AutoCloseable {
         o.addProperty("totalLatencyMs", res.totalLatencyMs());
         o.addProperty("totalInputTokens", res.totalInputTokens());
         o.addProperty("totalOutputTokens", res.totalOutputTokens());
+        o.addProperty("totalCachedInputTokens", res.totalCachedInputTokens());
+        o.addProperty("estimatedCostUsd", res.estimatedCostUsd());
+        o.addProperty("formattedCost", res.formattedCostSummary());
         o.addProperty("cancelled", res.cancelled());
         o.addProperty("errorSummary", res.errorSummary());
         o.addProperty("sessionTurns", conversationHistory.size() / 2);
@@ -1333,12 +1388,22 @@ public final class TriModelStudioServer implements AutoCloseable {
             if (!ver.isBlank()) cfg.anthropicVersion = ver;
         }
         if (po.has("cliExecutable") && !po.get("cliExecutable").isJsonNull()) {
-            String exe = po.get("cliExecutable").getAsString().trim();
-            cfg.cliExecutable = exe.isBlank() ? type.getDefaultCliExecutable() : exe;
+            String requestedExe = po.get("cliExecutable").getAsString().trim();
+            String currentExe = cfg.cliExecutable == null ? "" : cfg.cliExecutable.trim();
+            if (!requestedExe.isEmpty() && !requestedExe.equals(currentExe)
+                    && !requestedExe.equals(type.getDefaultCliExecutable())) {
+                throw new SecurityException(
+                        "Changing CLI executable paths is disabled in --web mode for security. Configure custom executables in the desktop app or studio-config.json.");
+            }
         }
         if (po.has("cliArgs") && !po.get("cliArgs").isJsonNull()) {
-            String args = po.get("cliArgs").getAsString().trim();
-            cfg.cliArgs = args.isBlank() ? type.getDefaultCliArgs() : args;
+            String requestedArgs = po.get("cliArgs").getAsString().trim();
+            String currentArgs = cfg.cliArgs == null ? "" : cfg.cliArgs.trim();
+            if (!requestedArgs.isEmpty() && !requestedArgs.equals(currentArgs)
+                    && !requestedArgs.equals(type.getDefaultCliArgs())) {
+                throw new SecurityException(
+                        "Changing CLI argument templates is disabled in --web mode for security.");
+            }
         }
         if (po.has("oauthClientId") && !po.get("oauthClientId").isJsonNull()) {
             cfg.oauthClientId = po.get("oauthClientId").getAsString().trim();

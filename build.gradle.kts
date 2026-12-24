@@ -2,7 +2,7 @@ import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 
 plugins {
     id("java")
-    id("org.jetbrains.intellij.platform") version "2.10.2"
+    id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
 group = providers.gradleProperty("pluginGroup").get()
@@ -43,6 +43,14 @@ tasks {
 
     patchPluginXml {
         sinceBuild.set(providers.gradleProperty("sinceBuild"))
+    }
+
+    register<JavaExec>("runPluginTestSuite") {
+        group = "verification"
+        description = "Runs the Tri-Model AI Orchestrator automated test suite."
+        dependsOn("testClasses")
+        classpath = sourceSets.getByName("test").runtimeClasspath
+        mainClass.set("io.github.obelisk121.trimodel.TriModelPluginTestSuite")
     }
 }
 

@@ -391,13 +391,23 @@ public final class GeminiClient implements ModelClient {
             }
 
             if ("incomplete".equalsIgnoreCase(status) || "requires_continuation".equalsIgnoreCase(status)) {
-                textOut.append("\n\n> *[Note: Gemini response reached max_output_tokens (status: ")
-                        .append(status)
-                        .append(") and may be truncated.]*");
+                return ModelResponse.error(ModelProviderType.GEMINI, resolvedModel,
+                        "Gemini response reached max_output_tokens (status: " + status
+                                + ") and was truncated before completion. Increase Max Output Tokens in Settings.",
+                        latencyMs);
+            }
+
+            long cachedInteractionsTokens = 0;
+            if (root.has("usage") && root.get("usage").isJsonObject()) {
+                JsonObject u = root.getAsJsonObject("usage");
+                cachedInteractionsTokens = Math.max(
+                        HttpTransport.getLong(u, "total_cached_tokens"),
+                        HttpTransport.getLong(u, "cached_content_token_count")
+                );
             }
 
             return ModelResponse.ok(ModelProviderType.GEMINI, resolvedModel,
-                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, latencyMs);
+                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, cachedInteractionsTokens, latencyMs);
         } catch (Exception e) {
             return ModelResponse.error(ModelProviderType.GEMINI, modelId,
                     "Failed to parse Gemini Interactions response: " + e.getMessage(), latencyMs);
@@ -465,9 +475,11 @@ public final class GeminiClient implements ModelClient {
             long inputTokens = 0;
             long outputTokens = 0;
             long thoughtsTokens = 0;
+            long cachedInputTokens = 0;
             if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
                 JsonObject usage = root.getAsJsonObject("usageMetadata");
                 inputTokens = HttpTransport.getLong(usage, "promptTokenCount");
+                cachedInputTokens = HttpTransport.getLong(usage, "cachedContentTokenCount");
                 long candidatesTokens = HttpTransport.getLong(usage, "candidatesTokenCount");
                 thoughtsTokens = HttpTransport.getLong(usage, "thoughtsTokenCount");
                 outputTokens = candidatesTokens + Math.max(0L, thoughtsTokens);
@@ -521,13 +533,23 @@ public final class GeminiClient implements ModelClient {
             }
 
             if ("MAX_TOKENS".equalsIgnoreCase(primaryFinishReason) || "CONTINUATION".equalsIgnoreCase(primaryFinishReason)) {
-                textOut.append("\n\n> *[Note: Gemini response reached maxOutputTokens (finishReason: ")
-                        .append(primaryFinishReason)
-                        .append(") and may be truncated.]*");
+                return ModelResponse.error(ModelProviderType.GEMINI, resolvedModel,
+                        "Gemini generateContent output was truncated at maxOutputTokens (finishReason: "
+                                + primaryFinishReason + "). Increase Max Output Tokens in Settings.",
+                        latencyMs);
+            }
+            if ("SAFETY".equalsIgnoreCase(primaryFinishReason)
+                    || "RECITATION".equalsIgnoreCase(primaryFinishReason)
+                    || "BLOCKLIST".equalsIgnoreCase(primaryFinishReason)
+                    || "PROHIBITED_CONTENT".equalsIgnoreCase(primaryFinishReason)
+                    || "SPII".equalsIgnoreCase(primaryFinishReason)) {
+                return ModelResponse.error(ModelProviderType.GEMINI, resolvedModel,
+                        "Gemini halted generation (finishReason: " + primaryFinishReason + ").",
+                        latencyMs);
             }
 
             return ModelResponse.ok(ModelProviderType.GEMINI, resolvedModel,
-                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, latencyMs);
+                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, cachedInputTokens, latencyMs);
         } catch (Exception e) {
             return ModelResponse.error(ModelProviderType.GEMINI, modelId,
                     "Failed to parse Gemini generateContent response: " + e.getMessage(), latencyMs);

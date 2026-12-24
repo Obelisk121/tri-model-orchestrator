@@ -53,18 +53,24 @@ You are responsible for ensuring that sending proprietary or personal data to yo
 
 ## 4. Credential & Local Storage
 
-- **API Keys & Optional OAuth Client Secrets:** Stored exclusively using **JetBrains PasswordSafe** (backed by macOS Keychain, Windows Credential Manager, or Linux Secret Service). Secrets are **never** written to `tri-model-orchestrator.xml`, project files, or IDE logs. Optional environment variable fallbacks (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`) are read in memory only.
-- **Browser OAuth 2.0 (Temporary Session) Tokens:** When you use **Browser OAuth (Temporary Session)** mode, the plugin opens your default system browser to your configured provider's official OAuth 2.0 consent page using **PKCE (S256)** and a temporary localhost-only listener (`127.0.0.1`) that shuts down immediately after receiving the redirect. By default (`Temporary session only` enabled), the resulting access token is held **strictly in RAM**, no refresh token is retained, and the session is automatically wiped when PyCharm closes or when you click **Sign Out**. If you explicitly uncheck `Temporary session only`, the OAuth token is stored only in **JetBrains PasswordSafe** until you click **Sign Out**. The plugin **never** reads, scrapes, or extracts browser cookies or local browser profile databases.
-- **Non-Secret Settings:** Provider enablement flags, model IDs, base URLs, OAuth client IDs/endpoints, role assignments, and orchestration preferences are stored locally in JetBrains IDE configuration (`tri-model-orchestrator.xml`).
-- **Session History:** Held solely in memory during your IDE session and discarded when you click **New** or close the project.
+- **API Keys & Optional OAuth Client Secrets:**
+  - **JetBrains IDE Plugin:** Stored exclusively using **JetBrains PasswordSafe** (backed by macOS Keychain, Windows Credential Manager, or Linux Secret Service). Secrets are **never** written to `tri-model-orchestrator.xml`, project files, or IDE logs.
+  - **Standalone Desktop App (`Tri-Model AI Studio`):** Stored in your operating system's native **Keychain / Secret Service / Credential Vault** (`TriModelAiOrchestrator` service entry), automatically migrating and removing any legacy `secrets.json` file; an owner-only (`0600`) `~/.tri-model-orchestrator/secrets.json` fallback is used only on headless environments without an OS keyring daemon.
+  - Optional environment variable fallbacks (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`) are read in memory only.
+- **HTTPS-Only & Zero Redirect Credential Forwarding:** Outbound API calls disable HTTP redirects (`Redirect.NEVER`) and require `https://` for all non-loopback hosts so credentials cannot leak over unencrypted links or cross-host redirects.
+- **Browser OAuth 2.0 (Temporary Session) Tokens:** When you use **Browser OAuth (Temporary Session)** mode, the app opens your default system browser to your configured provider's official OAuth 2.0 consent page using **PKCE (S256)** and a temporary localhost-only listener (`127.0.0.1`) that shuts down immediately after receiving the redirect. By default (`Temporary session only` enabled), the resulting access token is held **strictly in RAM**, no refresh token is retained, and the session is wiped on exit or **Sign Out**. Neither the plugin nor the desktop app ever reads, scrapes, or extracts browser cookies or local browser profile databases.
+- **Non-Secret Settings:** Provider enablement flags, model IDs, base URLs, role assignments, and orchestration preferences are stored locally in JetBrains IDE configuration (`tri-model-orchestrator.xml`) or `~/.tri-model-orchestrator/studio-config.json` (`0600`).
+- **Session History:**
+  - **JetBrains IDE Plugin:** Held solely in memory during your IDE session and discarded when you click **New** or close the project.
+  - **Standalone Desktop App (`Tri-Model AI Studio`):** Saved locally on your machine in an owner-only (`0600`) file at `~/.tri-model-orchestrator/chat-sessions.json` (including prompts, model outputs, and proposed diffs so sessions survive app restarts). You can delete individual sessions via **Delete** in the `HISTORY` sidebar or delete `~/.tri-model-orchestrator/chat-sessions.json` at any time; nothing in this file is ever transmitted anywhere except when you explicitly send a follow-up turn to your configured AI providers.
 
 ---
 
 ## 5. Your Rights (GDPR / EEA & Global Users)
 
-Because the plugin maintainer does not collect, store, or process your personal data on any server:
+Because the maintainer does not collect, store, or process your personal data on any server:
 
-- **Access, Rectification, and Erasure:** You retain full local control. You can inspect or delete stored API keys at any time in **Settings → Tools → Tri-Model AI Orchestrator** (or your OS Keychain), clear session history with **New**, or uninstall the plugin to remove all local state.
+- **Access, Rectification, and Erasure:** You retain full local control. You can inspect or delete stored API keys at any time in **Settings** (or your OS Keychain), clear or delete chat sessions in the UI (or remove `~/.tri-model-orchestrator/`), or uninstall the plugin/app to remove all local state.
 - **Third-Party Provider Rights:** To exercise data rights regarding prompts processed by Anthropic, OpenAI, or Google, please consult their respective privacy portals linked in Section 3.
 
 ---

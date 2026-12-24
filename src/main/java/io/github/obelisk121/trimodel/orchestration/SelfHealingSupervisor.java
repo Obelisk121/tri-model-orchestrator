@@ -228,8 +228,33 @@ public final class SelfHealingSupervisor {
             Consumer<ModelProgressEvent> extraProgressListener,
             BooleanSupplier globalCancel
     ) {
+        return executeSupervised(
+                stageId,
+                stageName,
+                preferredClient,
+                baseRequest,
+                allowPeerFailover,
+                Set.of(),
+                listener,
+                extraProgressListener,
+                globalCancel
+        );
+    }
+
+    public SupervisedOutcome executeSupervised(
+            String stageId,
+            String stageName,
+            ModelClient preferredClient,
+            ModelRequest baseRequest,
+            boolean allowPeerFailover,
+            Set<ModelProviderType> excludedFailoverProviders,
+            OrchestrationListener listener,
+            Consumer<ModelProgressEvent> extraProgressListener,
+            BooleanSupplier globalCancel
+    ) {
         OrchestrationListener cb = listener == null ? OrchestrationListener.NO_OP : listener;
         BooleanSupplier isGlobalCancelled = globalCancel == null ? () -> false : globalCancel;
+        Set<ModelProviderType> excluded = excludedFailoverProviders == null ? Set.of() : Set.copyOf(excludedFailoverProviders);
 
         ModelClient initialClient = preferredClient;
         boolean circuitSwitchedAtStart = false;
@@ -238,7 +263,7 @@ public final class SelfHealingSupervisor {
         // Proactive circuit-breaker: if preferred provider already failed all retries earlier in this run
         // and a verified healthy peer is available, route directly to the healthy peer instead of hanging again!
         if (allowPeerFailover && degradedProviders.contains(preferredClient.getProviderType())) {
-            ModelClient healthyPeer = pickBestFallbackPeer(preferredClient.getProviderType());
+            ModelClient healthyPeer = pickBestFallbackPeer(preferredClient.getProviderType(), excluded);
             if (healthyPeer != null) {
                 initialClient = healthyPeer;
                 circuitSwitchedAtStart = true;
@@ -251,7 +276,7 @@ public final class SelfHealingSupervisor {
         }
 
         ModelClient fallbackPeerCandidate = allowPeerFailover
-                ? pickBestFallbackPeer(initialClient.getProviderType())
+                ? pickBestFallbackPeer(initialClient.getProviderType(), excluded)
                 : null;
         int totalBudgetAttempts = maxSameProviderAttempts + (fallbackPeerCandidate != null ? 1 : 0);
 
@@ -445,7 +470,7 @@ public final class SelfHealingSupervisor {
 
         // Attempt automatic failover to a healthy peer model if enabled and available!
         if (allowPeerFailover && !isGlobalCancelled.getAsBoolean()) {
-            ModelClient peer = pickBestFallbackPeer(currentClient.getProviderType());
+            ModelClient peer = pickBestFallbackPeer(currentClient.getProviderType(), excluded);
             if (peer != null) {
                 attemptsUsed++;
                 handle.selfHealed = true;
@@ -513,11 +538,13 @@ public final class SelfHealingSupervisor {
         );
     }
 
-    private ModelClient pickBestFallbackPeer(ModelProviderType failedProvider) {
+    private ModelClient pickBestFallbackPeer(ModelProviderType failedProvider, Set<ModelProviderType> excludedProviders) {
+        Set<ModelProviderType> excluded = excludedProviders == null ? Set.of() : excludedProviders;
         Collection<ModelClient> candidates = allClients.values();
         // 1. Prefer a peer already verified healthy in this run
         for (ModelClient c : candidates) {
             if (c.getProviderType() != failedProvider
+                    && !excluded.contains(c.getProviderType())
                     && healthyVerifiedProviders.contains(c.getProviderType())
                     && !degradedProviders.contains(c.getProviderType())) {
                 return c;
@@ -525,7 +552,9 @@ public final class SelfHealingSupervisor {
         }
         // 2. Otherwise any configured non-degraded peer
         for (ModelClient c : candidates) {
-            if (c.getProviderType() != failedProvider && !degradedProviders.contains(c.getProviderType())) {
+            if (c.getProviderType() != failedProvider
+                    && !excluded.contains(c.getProviderType())
+                    && !degradedProviders.contains(c.getProviderType())) {
                 return c;
             }
         }

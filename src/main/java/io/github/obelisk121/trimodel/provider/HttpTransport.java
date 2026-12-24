@@ -25,7 +25,7 @@ import java.util.function.BooleanSupplier;
 public final class HttpTransport {
     private static final HttpClient SHARED_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(20))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .proxy(ProxySelector.getDefault())
             .build();
 
@@ -59,6 +59,36 @@ public final class HttpTransport {
     private HttpTransport() {
     }
 
+    public static boolean isSecureOrLoopbackEndpoint(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim());
+            String scheme = uri.getScheme();
+            if ("https".equalsIgnoreCase(scheme)) {
+                return uri.getHost() != null && !uri.getHost().isBlank();
+            }
+            if ("http".equalsIgnoreCase(scheme)) {
+                return isLoopbackHost(uri.getHost());
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isLoopbackHost(String host) {
+        if (host == null || host.isBlank()) {
+            return false;
+        }
+        String h = host.trim();
+        return "localhost".equalsIgnoreCase(h)
+                || "127.0.0.1".equals(h)
+                || "::1".equalsIgnoreCase(h)
+                || "[::1]".equalsIgnoreCase(h);
+    }
+
     public static HttpResult postJson(
             String url,
             Map<String, String> headers,
@@ -69,6 +99,11 @@ public final class HttpTransport {
         long startNanos = System.nanoTime();
         if (isCancelled != null && isCancelled.getAsBoolean()) {
             return new HttpResult(0, "", 0, true, "Cancelled before request started");
+        }
+        if (!isSecureOrLoopbackEndpoint(url)) {
+            return new HttpResult(0, "", elapsedMs(startNanos), false,
+                    "Refusing insecure non-HTTPS endpoint '" + url
+                            + "' (HTTPS is required for all non-localhost API endpoints to protect credentials).");
         }
 
         try {
@@ -96,6 +131,11 @@ public final class HttpTransport {
         long startNanos = System.nanoTime();
         if (isCancelled != null && isCancelled.getAsBoolean()) {
             return new HttpResult(0, "", 0, true, "Cancelled before request started");
+        }
+        if (!isSecureOrLoopbackEndpoint(url)) {
+            return new HttpResult(0, "", elapsedMs(startNanos), false,
+                    "Refusing insecure non-HTTPS endpoint '" + url
+                            + "' (HTTPS is required for all non-localhost API endpoints to protect credentials).");
         }
 
         try {

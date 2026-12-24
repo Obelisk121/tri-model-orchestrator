@@ -10,6 +10,7 @@ public record ModelResponse(
         String thinking,
         long inputTokens,
         long outputTokens,
+        long cachedInputTokens,
         long latencyMs,
         boolean success,
         String errorMessage
@@ -18,7 +19,22 @@ public record ModelResponse(
         modelId = modelId == null ? "" : modelId;
         content = content == null ? "" : content;
         thinking = thinking == null ? "" : thinking;
+        cachedInputTokens = Math.max(0L, cachedInputTokens);
         errorMessage = errorMessage == null ? "" : errorMessage;
+    }
+
+    public ModelResponse(
+            ModelProviderType provider,
+            String modelId,
+            String content,
+            String thinking,
+            long inputTokens,
+            long outputTokens,
+            long latencyMs,
+            boolean success,
+            String errorMessage
+    ) {
+        this(provider, modelId, content, thinking, inputTokens, outputTokens, 0L, latencyMs, success, errorMessage);
     }
 
     public static ModelResponse ok(
@@ -30,7 +46,20 @@ public record ModelResponse(
             long outputTokens,
             long latencyMs
     ) {
-        return new ModelResponse(provider, modelId, content, thinking, inputTokens, outputTokens, latencyMs, true, "");
+        return new ModelResponse(provider, modelId, content, thinking, inputTokens, outputTokens, 0L, latencyMs, true, "");
+    }
+
+    public static ModelResponse ok(
+            ModelProviderType provider,
+            String modelId,
+            String content,
+            String thinking,
+            long inputTokens,
+            long outputTokens,
+            long cachedInputTokens,
+            long latencyMs
+    ) {
+        return new ModelResponse(provider, modelId, content, thinking, inputTokens, outputTokens, cachedInputTokens, latencyMs, true, "");
     }
 
     public static ModelResponse error(
@@ -39,7 +68,7 @@ public record ModelResponse(
             String errorMessage,
             long latencyMs
     ) {
-        return new ModelResponse(provider, modelId, "", "", 0, 0, latencyMs, false, errorMessage);
+        return new ModelResponse(provider, modelId, "", "", 0, 0, 0L, latencyMs, false, errorMessage);
     }
 
     public long totalTokens() {

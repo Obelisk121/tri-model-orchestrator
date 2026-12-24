@@ -318,6 +318,14 @@ public final class StudioWorkspaceService {
     }
 
     public synchronized ApplyOutcome applyChanges(String workspaceRoot, List<FileWriteRequest> requests) {
+        return applyChanges(workspaceRoot, requests, false);
+    }
+
+    public synchronized ApplyOutcome applyChanges(
+            String workspaceRoot,
+            List<FileWriteRequest> requests,
+            boolean allowProtectedConfigPaths
+    ) {
         if (requests == null || requests.isEmpty()) {
             return new ApplyOutcome(false, List.of(), undoStack.size(), "No file changes selected to apply.");
         }
@@ -340,12 +348,24 @@ public final class StudioWorkspaceService {
                 return new ApplyOutcome(false, List.of(), undoStack.size(),
                         "Blocked unsafe relative path: " + req.relativePath());
             }
+            String lowerRel = cleanRel.toLowerCase(java.util.Locale.ROOT);
+            // Always block .git internals and secret/key files even if protected config override is granted
+            if (lowerRel.equals(".git") || lowerRel.startsWith(".git/")) {
+                return new ApplyOutcome(false, List.of(), undoStack.size(),
+                        "Refusing to write inside protected Git metadata directory: " + cleanRel);
+            }
             try {
                 Path target = resolveSafeRelativeTarget(root, cleanRel);
                 if (isSecretFileName(target.getFileName().toString())
                         || WorkspacePathService.isRestrictedSystemOrSecretPath(target, userHome)) {
                     return new ApplyOutcome(false, List.of(), undoStack.size(),
                             "Refusing to write sensitive/restricted path: " + cleanRel);
+                }
+                if (!allowProtectedConfigPaths
+                        && io.github.obelisk121.trimodel.orchestration.WorkspaceTestVerifier.isProtectedRepoExecutionPath(cleanRel)) {
+                    return new ApplyOutcome(false, List.of(), undoStack.size(),
+                            "Blocked edit to protected project configuration path (" + cleanRel
+                                    + "). Review manually before modifying .claude/, .mcp.json, .idea/, .vscode/, or .github/workflows/.");
                 }
                 if (Files.exists(target) && Files.isDirectory(target)) {
                     return new ApplyOutcome(false, List.of(), undoStack.size(),

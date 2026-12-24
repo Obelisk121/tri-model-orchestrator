@@ -24,7 +24,7 @@ public record ModelRequest(
         systemPrompt = systemPrompt == null ? "" : systemPrompt;
         userPrompt = userPrompt == null ? "" : userPrompt;
         history = history == null ? List.of() : List.copyOf(history);
-        maxOutputTokens = maxOutputTokens <= 0 ? 8192 : maxOutputTokens;
+        maxOutputTokens = maxOutputTokens <= 0 ? 24576 : maxOutputTokens;
         timeoutSeconds = timeoutSeconds <= 0 ? 120 : timeoutSeconds;
         workingDirectory = workingDirectory == null ? "" : workingDirectory.trim();
 
@@ -69,7 +69,7 @@ public record ModelRequest(
     }
 
     public static ModelRequest simple(String systemPrompt, String userPrompt) {
-        return new ModelRequest(systemPrompt, userPrompt, List.of(), 8192, 120, "", List.of(), false, null);
+        return new ModelRequest(systemPrompt, userPrompt, List.of(), 24576, 120, "", List.of(), false, null);
     }
 
     public ModelRequest withWorkspace(String workingDir, List<String> authorizedDirs) {

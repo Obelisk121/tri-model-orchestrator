@@ -16,12 +16,18 @@ import io.github.obelisk121.trimodel.model.StageResult;
 import io.github.obelisk121.trimodel.provider.CliModelClient;
 import io.github.obelisk121.trimodel.provider.ModelClient;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -37,12 +43,22 @@ import java.util.regex.Pattern;
  * Multi-model orchestration engine coordinating Claude, ChatGPT, and Gemini across
  * sequential pipelines, iterative dual-review loops, parallel councils, deep audits,
  * and side-by-side comparisons — with anti-sycophancy, blind peer handoffs,
- * topic-by-topic verification, and contradiction guards.
+ * topic-by-topic verification, structured verdict parsing, and contradiction guards.
  */
 public final class OrchestrationEngine {
 
-    private static final Pattern VERDICT_PATTERN = Pattern.compile("(?im)^\\s*VERDICT\\s*:\\s*(APPROVE|REVISE)\\b");
+    private static final Pattern VERDICT_PATTERN = Pattern.compile("(?im)^\\s*(?:\\*\\*)?VERDICT(?:\\*\\*)?\\s*:\\s*`?(APPROVE|REVISE)`?\\b");
     private static final Pattern UNRESOLVED_DEFECT_PATTERN = Pattern.compile("\\[(CRITICAL|MAJOR|DISPUTED)\\]");
+    private static final Pattern NEGATED_DEFECT_CLAUSE_PATTERN = Pattern.compile(
+            "(?i)\\b(?:no|zero|0|without(?:\\s+any)?|none\\s+of(?:\\s+the)?|free\\s+of|resolved\\s+all|fixed\\s+all)"
+                    + "(?:\\s+(?:remaining|unresolved|open|new|further))?"
+                    + "(?:\\s+\\[(?:CRITICAL|MAJOR|MINOR|SUGGESTION|DISPUTED)\\](?:\\s*(?:,|/|or|and)\\s*\\[(?:CRITICAL|MAJOR|MINOR|SUGGESTION|DISPUTED)\\])*)"
+    );
+    private static final Pattern JSON_FENCE_BLOCK_PATTERN = Pattern.compile(
+            "(?is)```(?:json)?\\s*(\\{[\\s\\S]*?\"verdict\"[\\s\\S]*?\\})\\s*```"
+    );
+    private static final Pattern ANY_FENCE_BLOCK_PATTERN = Pattern.compile("(?s)```.*?```");
+    private static final Pattern TABLE_DISPUTED_CELL_PATTERN = Pattern.compile("(?m)\\|\\s*\\[DISPUTED\\]\\s*\\|");
     private static final int MAX_PEER_HANDOFF_CHARS = 32_000;
 
     public record RunOptions(
@@ -58,7 +74,9 @@ public final class OrchestrationEngine {
             AgentSkillConfig agentSkills,
             String workingDirectory,
             List<String> authorizedDirectories,
-            String workspaceSummaryMarkdown
+            String workspaceSummaryMarkdown,
+            String verificationCommand,
+            double maxRunCostUsd
     ) {
         public RunOptions {
             mode = mode == null ? OrchestrationMode.PIPELINE : mode;
@@ -66,7 +84,7 @@ public final class OrchestrationEngine {
             attachments = attachments == null ? List.of() : List.copyOf(attachments);
             history = history == null ? List.of() : List.copyOf(history);
             maxReviewRounds = Math.max(1, Math.min(4, maxReviewRounds));
-            maxOutputTokens = maxOutputTokens <= 0 ? 8192 : maxOutputTokens;
+            maxOutputTokens = maxOutputTokens <= 0 ? 24576 : maxOutputTokens;
             timeoutSeconds = timeoutSeconds <= 0 ? 120 : timeoutSeconds;
             customSystemInstructions = customSystemInstructions == null ? "" : customSystemInstructions;
             agentSkills = agentSkills == null
@@ -89,6 +107,28 @@ public final class OrchestrationEngine {
             }
             authorizedDirectories = List.copyOf(dirs);
             workspaceSummaryMarkdown = workspaceSummaryMarkdown == null ? "" : workspaceSummaryMarkdown;
+            verificationCommand = verificationCommand == null ? "" : verificationCommand.trim();
+            maxRunCostUsd = Math.max(0.0, maxRunCostUsd);
+        }
+
+        public RunOptions(
+                OrchestrationMode mode,
+                RoleAssignment roles,
+                List<ContextAttachment> attachments,
+                List<ChatMessage> history,
+                int maxReviewRounds,
+                boolean councilCrossCritique,
+                int maxOutputTokens,
+                int timeoutSeconds,
+                String customSystemInstructions,
+                AgentSkillConfig agentSkills,
+                String workingDirectory,
+                List<String> authorizedDirectories,
+                String workspaceSummaryMarkdown
+        ) {
+            this(mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
+                    maxOutputTokens, timeoutSeconds, customSystemInstructions, agentSkills,
+                    workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, "", 0.0);
         }
 
         public RunOptions(
@@ -105,7 +145,7 @@ public final class OrchestrationEngine {
         ) {
             this(mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
                     maxOutputTokens, timeoutSeconds, customSystemInstructions, agentSkills,
-                    "", List.of(), "");
+                    "", List.of(), "", "", 0.0);
         }
 
         public RunOptions(
@@ -122,7 +162,23 @@ public final class OrchestrationEngine {
             this(mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
                     maxOutputTokens, timeoutSeconds, customSystemInstructions,
                     AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE),
-                    "", List.of(), "");
+                    "", List.of(), "", "", 0.0);
+        }
+
+        public RunOptions withVerificationCommand(String command) {
+            return new RunOptions(
+                    mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
+                    maxOutputTokens, timeoutSeconds, customSystemInstructions, agentSkills,
+                    workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, command, maxRunCostUsd
+            );
+        }
+
+        public RunOptions withMaxRunCostUsd(double budgetUsd) {
+            return new RunOptions(
+                    mode, roles, attachments, history, maxReviewRounds, councilCrossCritique,
+                    maxOutputTokens, timeoutSeconds, customSystemInstructions, agentSkills,
+                    workingDirectory, authorizedDirectories, workspaceSummaryMarkdown, verificationCommand, budgetUsd
+            );
         }
     }
 
@@ -489,14 +545,26 @@ public final class OrchestrationEngine {
                     : "Pipeline failed during Architecture and Implementation stages.";
         }
 
-        // Stage 3: Independent Reviewer (blind peer labels when enabled)
+        WorkspaceTestVerifier.VerificationReport pipelineTestReport = runTestVerificationStage(
+                "pipeline-2b-verify",
+                "2b. Automated Test Verification",
+                s2.response().content(),
+                s2.provider(),
+                options,
+                stages,
+                cb,
+                cancel
+        );
+        if (cancel.getAsBoolean()) return cancelledSummary(stages);
+
+        // Stage 3: Independent Reviewer (blind peer labels when enabled; Coder excluded from failover)
         String coderLabel = peerLabel(s2.provider(), "Prior Agent (Coder)", skills);
-        String reviewPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
-                + fullContextBlock(options)
-                + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
+        String reviewPrompt = basePromptWithContext
+                + (s1.isSuccess() ? "\n\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
                 + approvalNotesBlock
-                + "\n## Proposed Implementation (" + coderLabel + ")\n"
-                + s2.response().content();
+                + "\n\n## Proposed Implementation (" + coderLabel + ")\n"
+                + s2.response().content()
+                + pipelineTestReport.formatForReviewerPrompt();
         StageResult s3 = runStage(
                 "pipeline-3-reviewer",
                 "3. Independent Adversarial Review",
@@ -508,17 +576,20 @@ public final class OrchestrationEngine {
                 options,
                 stages,
                 cb,
-                cancel
+                cancel,
+                false,
+                null,
+                Set.of(s2.provider())
         );
         if (cancel.getAsBoolean()) return cancelledSummary(stages);
 
         // Stage 4: Independent Finalizer / Arbiter
         String reviewerLabel = peerLabel(s3.provider(), "Prior Agent (Reviewer)", skills);
-        String finalizerPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
-                + fullContextBlock(options)
-                + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
+        String finalizerPrompt = basePromptWithContext
+                + (s1.isSuccess() ? "\n\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
                 + approvalNotesBlock
-                + "\n## Implementation (" + coderLabel + ")\n" + s2.response().content() + "\n"
+                + "\n\n## Implementation (" + coderLabel + ")\n" + s2.response().content() + "\n"
+                + pipelineTestReport.formatForReviewerPrompt()
                 + (s3.isSuccess() ? "\n## Independent Review (" + reviewerLabel + ")\n" + s3.response().content() : "");
         StageResult s4 = runStage(
                 "pipeline-4-finalizer",
@@ -549,6 +620,11 @@ public final class OrchestrationEngine {
         AgentSkillConfig skills = options.agentSkills();
         ModelClient coder = resolveClient(options.roles().getCoder(), "Coder", cb);
         List<ModelClient> reviewers = pickReviewersExcluding(coder.getProviderType(), cb);
+        Set<ModelProviderType> excludedFromReviewFailover = new LinkedHashSet<>();
+        excludedFromReviewFailover.add(coder.getProviderType());
+        for (ModelClient rev : reviewers) {
+            excludedFromReviewFailover.add(rev.getProviderType());
+        }
 
         // Round 1: Initial Implementation
         StageResult codeStage = runStage(
@@ -577,7 +653,20 @@ public final class OrchestrationEngine {
             final int currentRound = round;
             final String codeSnapshot = currentCode;
 
-            // Parallel dual review by the other two models (blind to each other and to model brand)
+            WorkspaceTestVerifier.VerificationReport testReport = runTestVerificationStage(
+                    "loop-r" + currentRound + "-verify",
+                    "Round " + currentRound + ": Automated Test Verification",
+                    codeSnapshot,
+                    coder.getProviderType(),
+                    options,
+                    stages,
+                    cb,
+                    cancel
+            );
+            if (cancel.getAsBoolean()) return cancelledSummary(stages);
+            final String testPromptSection = testReport.formatForReviewerPrompt();
+
+            // Parallel dual review by the other two models (blind to each other and to model brand; Coder excluded from failover)
             List<CompletableFuture<StageResult>> reviewFutures = new ArrayList<>();
             for (int idx = 0; idx < reviewers.size(); idx++) {
                 ModelClient revClient = reviewers.get(idx);
@@ -586,9 +675,9 @@ public final class OrchestrationEngine {
                         : "Security, Concurrency, Error Handling, Architecture & Algorithmic Performance";
                 String stageId = "loop-r" + currentRound + "-review-" + (idx + 1);
                 String stageName = "Round " + currentRound + ": Independent Review (" + (idx == 0 ? "Correctness" : "Security & Arch") + ")";
-                String reviewInput = "## Developer Request\n" + rawPrompt + "\n\n"
-                        + fullContextBlock(options)
-                        + "\n## Implementation Under Review (Round " + currentRound + ")\n" + codeSnapshot;
+                String reviewInput = basePromptWithContext
+                        + "\n\n## Implementation Under Review (Round " + currentRound + ")\n" + codeSnapshot
+                        + testPromptSection;
 
                 reviewFutures.add(CompletableFuture.supplyAsync(() -> runStage(
                         stageId,
@@ -601,7 +690,10 @@ public final class OrchestrationEngine {
                         options,
                         stages,
                         cb,
-                        cancel
+                        cancel,
+                        false,
+                        null,
+                        excludedFromReviewFailover
                 ), pool));
             }
 
@@ -612,9 +704,21 @@ public final class OrchestrationEngine {
 
             if (cancel.getAsBoolean()) return cancelledSummary(stages);
 
-            boolean needsRevision = false;
+            boolean needsRevision = testReport.executed() && !testReport.passed();
+            if (needsRevision) {
+                cb.onLog("Automated verification command failed in Round " + round + " (exit code "
+                        + testReport.exitCode() + ") — enforcing refinement pass.");
+            }
+            int failedReviews = 0;
+            int missingVerdictReviews = 0;
+            int explicitIndependentApprovals = 0;
+            int explicitSelfApprovals = 0;
+
             for (StageResult r : roundReviews) {
-                if (!r.isSuccess()) continue;
+                if (!r.isSuccess()) {
+                    failedReviews++;
+                    continue;
+                }
                 if ("REVISE".equalsIgnoreCase(r.verdict())) {
                     needsRevision = true;
                 } else if (skills.noBlindAgreement && hasUnresolvedDefects(r.response().content())) {
@@ -622,32 +726,57 @@ public final class OrchestrationEngine {
                     needsRevision = true;
                     cb.onLog("Anti-sycophancy guard: " + r.provider().getShortName()
                             + " flagged [CRITICAL]/[MAJOR]/[DISPUTED] findings despite APPROVE — enforcing refinement pass.");
+                } else if ("APPROVE".equalsIgnoreCase(r.verdict())) {
+                    if (r.provider() != coder.getProviderType()) {
+                        explicitIndependentApprovals++;
+                    } else {
+                        explicitSelfApprovals++;
+                    }
+                } else {
+                    // Blank/missing verdict never counts as approval
+                    missingVerdictReviews++;
                 }
             }
 
             if (!needsRevision) {
-                cb.onLog("All independent reviewers verified and approved implementation after Round " + round + ".");
-                return buildApprovedLoopSummary(currentCode, roundReviews, round);
+                if (failedReviews == 0 && missingVerdictReviews == 0
+                        && explicitIndependentApprovals == roundReviews.size() && !roundReviews.isEmpty()) {
+                    cb.onLog("All independent reviewers verified and approved implementation after Round " + round + ".");
+                    return buildApprovedLoopSummary(currentCode, roundReviews, round);
+                }
+                if (failedReviews == 0 && missingVerdictReviews == 0
+                        && explicitSelfApprovals == roundReviews.size() && !roundReviews.isEmpty()) {
+                    cb.onLog("Single-provider self-review completed in Round " + round + " (no independent model configured).");
+                    return buildSelfReviewedLoopSummary(currentCode, roundReviews, round);
+                }
+                cb.onLog("Review incomplete in Round " + round + " (" + explicitIndependentApprovals + "/"
+                        + roundReviews.size() + " explicit independent approvals, " + failedReviews
+                        + " failed, " + missingVerdictReviews + " without explicit verdict).");
+                return buildIncompleteReviewLoopSummary(
+                        currentCode, roundReviews, round, failedReviews, missingVerdictReviews);
             }
 
             if (round >= maxRounds) {
-                cb.onLog("Reached max review rounds (" + maxRounds + "); performing final refinement pass.");
+                cb.onLog("Reached max review rounds (" + maxRounds + "); performing final refinement pass (not re-reviewed).");
             } else {
                 cb.onLog("Independent reviewers flagged issues in Round " + round + "; running refinement...");
             }
 
             StringBuilder refinePrompt = new StringBuilder();
-            refinePrompt.append("## Developer Request\n").append(rawPrompt).append("\n\n");
-            refinePrompt.append(fullContextBlock(options));
-            refinePrompt.append("\n## Your Previous Implementation (Round ").append(round).append(")\n")
+            refinePrompt.append(basePromptWithContext).append("\n\n");
+            refinePrompt.append("## Your Previous Implementation (Round ").append(round).append(")\n")
                     .append(currentCode).append("\n\n");
+            if (testReport.executed()) {
+                refinePrompt.append(testPromptSection).append("\n");
+            }
             refinePrompt.append("## Independent Peer Reviews (Evaluate Each Finding Critically — Accept Valid Fixes, Reject False Positives)\n");
             for (int rIdx = 0; rIdx < roundReviews.size(); rIdx++) {
                 StageResult r = roundReviews.get(rIdx);
                 if (r.isSuccess()) {
                     String revLabel = peerLabel(r.provider(), "Peer Reviewer " + (rIdx + 1), skills);
+                    String verdictLabel = r.verdict().isBlank() ? "NO EXPLICIT VERDICT" : r.verdict();
                     refinePrompt.append("### ").append(r.stageName())
-                            .append(" [").append(revLabel).append(" - ").append(r.verdict()).append("]\n")
+                            .append(" [").append(revLabel).append(" - ").append(verdictLabel).append("]\n")
                             .append(r.response().content()).append("\n\n");
                 }
             }
@@ -670,7 +799,7 @@ public final class OrchestrationEngine {
             }
         }
 
-        return currentCode;
+        return buildUnreviewedFinalRevisionSummary(currentCode, maxRounds);
     }
 
     private String runParallelCouncil(
@@ -728,8 +857,7 @@ public final class OrchestrationEngine {
                 if (own == null || !own.isSuccess()) continue;
 
                 StringBuilder peerBundle = new StringBuilder();
-                peerBundle.append("## Original Developer Request\n").append(rawPrompt).append("\n\n");
-                peerBundle.append(fullContextBlock(options)).append("\n");
+                peerBundle.append(basePromptWithContext).append("\n\n");
                 peerBundle.append("## Your Initial Proposal (")
                         .append(peerLabel(client.getProviderType(), blindAliases.get(client.getProviderType()), skills))
                         .append(")\n").append(own.response().content()).append("\n\n");
@@ -767,8 +895,7 @@ public final class OrchestrationEngine {
         // Round 3: Chair Adjudication (blind labels when enabled)
         ModelClient chair = resolveClient(options.roles().getSynthesizer(), "Council Chair", cb);
         StringBuilder synthesisInput = new StringBuilder();
-        synthesisInput.append("## Original Developer Request\n").append(rawPrompt).append("\n\n");
-        synthesisInput.append(fullContextBlock(options)).append("\n");
+        synthesisInput.append(basePromptWithContext).append("\n\n");
         synthesisInput.append("## Round 1 Independent Proposals\n");
         for (StageResult prop : proposals.values()) {
             if (prop.isSuccess()) {
@@ -884,8 +1011,7 @@ public final class OrchestrationEngine {
 
         ModelClient synth = resolveClient(options.roles().getSynthesizer(), "Audit Synthesizer", cb);
         StringBuilder synthPrompt = new StringBuilder();
-        synthPrompt.append("## Analysis Request\n").append(rawPrompt).append("\n\n");
-        synthPrompt.append(fullContextBlock(options)).append("\n");
+        synthPrompt.append(basePromptWithContext).append("\n\n");
         synthPrompt.append("## Independent Audits to Cross-Verify Against the Source Code\n");
         for (int idx = 0; idx < audits.size(); idx++) {
             StageResult a = audits.get(idx);
@@ -978,6 +1104,59 @@ public final class OrchestrationEngine {
         return sb.toString();
     }
 
+    private WorkspaceTestVerifier.VerificationReport runTestVerificationStage(
+            String stageId,
+            String stageName,
+            String coderMarkdownOutput,
+            ModelProviderType coderProvider,
+            RunOptions options,
+            List<StageResult> stages,
+            OrchestrationListener cb,
+            BooleanSupplier cancel
+    ) {
+        if (options.verificationCommand().isBlank() || options.workingDirectory().isBlank()) {
+            return WorkspaceTestVerifier.VerificationReport.skipped("Not configured");
+        }
+        cb.onLog("Running verification command in isolated sandbox: `" + options.verificationCommand() + "`...");
+        cb.onStageStarted(stageId, stageName, coderProvider, "sandbox-verifier");
+        WorkspaceTestVerifier.VerificationReport report = WorkspaceTestVerifier.verifyProposedCode(
+                options.workingDirectory(),
+                options.verificationCommand(),
+                coderMarkdownOutput,
+                options.timeoutSeconds(),
+                cancel
+        );
+        if (!report.executed()) {
+            return report;
+        }
+        String summaryContent = (report.passed() ? "Verification command PASSED (exit 0)" : "Verification command FAILED (exit " + report.exitCode() + ")")
+                + " for `" + report.command() + "`\n\n```text\n" + report.output() + "\n```";
+        ModelResponse verifyResp = new ModelResponse(
+                coderProvider,
+                "sandbox-verifier",
+                summaryContent,
+                "",
+                0L,
+                0L,
+                report.durationMs(),
+                true,
+                ""
+        );
+        StageResult sr = new StageResult(
+                stageId,
+                stageName,
+                "Isolated worktree build/test check: `" + report.command() + "`",
+                coderProvider,
+                "sandbox-verifier",
+                StageResult.Status.COMPLETED,
+                verifyResp,
+                report.passed() ? "APPROVE" : "REVISE"
+        );
+        stages.add(sr);
+        cb.onStageCompleted(sr);
+        return report;
+    }
+
     private StageResult runStage(
             String stageId,
             String stageName,
@@ -1004,7 +1183,8 @@ public final class OrchestrationEngine {
                 cb,
                 cancel,
                 false,
-                null
+                null,
+                Set.of()
         );
     }
 
@@ -1023,7 +1203,63 @@ public final class OrchestrationEngine {
             boolean allowDirectWorkspaceEdits,
             Consumer<ModelProgressEvent> progressListener
     ) {
+        return runStage(
+                stageId,
+                stageName,
+                roleDescription,
+                client,
+                systemPrompt,
+                userPrompt,
+                history,
+                options,
+                stages,
+                cb,
+                cancel,
+                allowDirectWorkspaceEdits,
+                progressListener,
+                Set.of()
+        );
+    }
+
+    private StageResult runStage(
+            String stageId,
+            String stageName,
+            String roleDescription,
+            ModelClient client,
+            String systemPrompt,
+            String userPrompt,
+            List<ChatMessage> history,
+            RunOptions options,
+            List<StageResult> stages,
+            OrchestrationListener cb,
+            BooleanSupplier cancel,
+            boolean allowDirectWorkspaceEdits,
+            Consumer<ModelProgressEvent> progressListener,
+            Set<ModelProviderType> excludedFailoverProviders
+    ) {
         cb.onStageStarted(stageId, stageName, client.getProviderType(), client.getModelId());
+        if (options.maxRunCostUsd() > 0.0) {
+            List<StageResult> currentSnapshot;
+            synchronized (stages) {
+                currentSnapshot = new ArrayList<>(stages);
+            }
+            double spentUsd = io.github.obelisk121.trimodel.model.ModelCostEstimator.estimateTotalCostUsd(currentSnapshot);
+            if (spentUsd >= options.maxRunCostUsd()) {
+                String budgetErr = String.format(Locale.US,
+                        "Run spending limit reached ($%.4f >= $%.4f cap) — skipping remaining stage '%s'.",
+                        spentUsd, options.maxRunCostUsd(), stageName);
+                cb.onLog(budgetErr);
+                ModelResponse budgetResp = ModelResponse.error(
+                        client.getProviderType(), client.getModelId(), budgetErr, 0L);
+                StageResult skipped = new StageResult(
+                        stageId, stageName, roleDescription + " [Budget cap reached]",
+                        client.getProviderType(), client.getModelId(),
+                        StageResult.Status.FAILED, budgetResp, "");
+                stages.add(skipped);
+                cb.onStageCompleted(skipped);
+                return skipped;
+            }
+        }
         ModelRequest req = new ModelRequest(
                 systemPrompt,
                 userPrompt,
@@ -1048,6 +1284,7 @@ public final class OrchestrationEngine {
                 client,
                 req,
                 allowPeerFailover,
+                excludedFailoverProviders,
                 cb,
                 progressListener,
                 cancel
@@ -1099,11 +1336,77 @@ public final class OrchestrationEngine {
         return map;
     }
 
+    private static JsonObject tryExtractStructuredVerdictJson(String content) {
+        if (content == null || content.isBlank()) {
+            return null;
+        }
+        String trimmed = content.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            try {
+                JsonElement el = JsonParser.parseString(trimmed);
+                if (el.isJsonObject() && el.getAsJsonObject().has("verdict")) {
+                    return el.getAsJsonObject();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        Matcher m = JSON_FENCE_BLOCK_PATTERN.matcher(content);
+        JsonObject lastValid = null;
+        while (m.find()) {
+            try {
+                JsonElement el = JsonParser.parseString(m.group(1));
+                if (el.isJsonObject() && el.getAsJsonObject().has("verdict")) {
+                    lastValid = el.getAsJsonObject();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return lastValid;
+    }
+
+    private static String stripFencesAndBlockquotes(String content) {
+        if (content == null || content.isBlank()) {
+            return "";
+        }
+        String withoutFences = ANY_FENCE_BLOCK_PATTERN.matcher(content).replaceAll("\n");
+        StringBuilder sb = new StringBuilder();
+        for (String line : withoutFences.split("\\r?\\n")) {
+            if (line.stripLeading().startsWith(">")) {
+                continue;
+            }
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
+    }
+
     public static boolean hasUnresolvedDefects(String content) {
         if (content == null || content.isBlank()) {
             return false;
         }
-        return UNRESOLVED_DEFECT_PATTERN.matcher(content).find();
+        // 1. Check Markdown topic-audit table for explicit [DISPUTED] status cell
+        String unquoted = stripFencesAndBlockquotes(content);
+        if (TABLE_DISPUTED_CELL_PATTERN.matcher(unquoted).find()) {
+            return true;
+        }
+        // 2. Prefer structured JSON findings array when present
+        JsonObject structured = tryExtractStructuredVerdictJson(content);
+        if (structured != null && structured.has("findings") && structured.get("findings").isJsonArray()) {
+            JsonArray findings = structured.getAsJsonArray("findings");
+            for (JsonElement el : findings) {
+                if (!el.isJsonObject()) continue;
+                JsonObject f = el.getAsJsonObject();
+                String sev = f.has("severity") && !f.get("severity").isJsonNull()
+                        ? f.get("severity").getAsString().trim().toUpperCase(Locale.ROOT)
+                        : "";
+                if ("CRITICAL".equals(sev) || "MAJOR".equals(sev) || "DISPUTED".equals(sev)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 3. Negation-safe, quote-safe prose check (e.g. "no [CRITICAL] issues" does NOT trigger false revision)
+        String withoutNegations = NEGATED_DEFECT_CLAUSE_PATTERN.matcher(unquoted).replaceAll(" ");
+        return UNRESOLVED_DEFECT_PATTERN.matcher(withoutNegations).find();
     }
 
     private ModelClient resolveClient(ModelProviderType preferred, String roleName, OrchestrationListener cb) {
@@ -1152,12 +1455,20 @@ public final class OrchestrationEngine {
         return List.of();
     }
 
-    static String parseVerdict(String content) {
+    public static String parseVerdict(String content) {
         if (content == null || content.isBlank()) return "";
-        Matcher m = VERDICT_PATTERN.matcher(content);
+        JsonObject structured = tryExtractStructuredVerdictJson(content);
+        if (structured != null && structured.has("verdict") && !structured.get("verdict").isJsonNull()) {
+            String raw = structured.get("verdict").getAsString().trim().toUpperCase(Locale.ROOT);
+            if ("APPROVE".equals(raw) || "REVISE".equals(raw)) {
+                return raw;
+            }
+        }
+        String sanitized = stripFencesAndBlockquotes(content);
+        Matcher m = VERDICT_PATTERN.matcher(sanitized);
         String found = "";
         while (m.find()) {
-            found = m.group(1).toUpperCase();
+            found = m.group(1).toUpperCase(Locale.ROOT);
         }
         return found;
     }
@@ -1179,11 +1490,13 @@ public final class OrchestrationEngine {
         );
     }
 
-    private static String buildBaseUserPrompt(String userPrompt, String contextBlock) {
+    static String buildBaseUserPrompt(String userPrompt, String contextBlock) {
         if (contextBlock == null || contextBlock.isBlank()) {
             return userPrompt.trim();
         }
-        return "## Task\n" + userPrompt.trim() + "\n\n" + contextBlock;
+        return contextBlock.trim()
+                + "\n\n## Task\n" + userPrompt.trim()
+                + "\n<!-- TRIMODEL_SHARED_CONTEXT_END -->";
     }
 
     private static String buildApprovedLoopSummary(String code, List<StageResult> reviews, int round) {
@@ -1194,10 +1507,54 @@ public final class OrchestrationEngine {
             if (r.isSuccess()) {
                 sb.append("- **").append(r.provider().getFullName()).append("** (")
                         .append(r.roleDescription()).append("): `")
-                        .append(r.verdict().isBlank() ? "APPROVED" : r.verdict()).append("`\n");
+                        .append(r.verdict()).append("`\n");
             }
         }
         return sb.toString();
+    }
+
+    private static String buildSelfReviewedLoopSummary(String code, List<StageResult> reviews, int round) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("> **Not Independently Reviewed (Single-Model Self-Review in Round ").append(round)
+                .append("):** Only one AI provider is configured; no independent second model verified this implementation.\n\n");
+        sb.append(code).append("\n\n---\n\n### Self-Review Notes\n");
+        for (StageResult r : reviews) {
+            sb.append("- **").append(r.provider().getFullName()).append("** (")
+                    .append(r.roleDescription()).append("): `")
+                    .append(r.isSuccess() ? (r.verdict().isBlank() ? "NO VERDICT" : r.verdict()) : "FAILED")
+                    .append("`\n");
+        }
+        return sb.toString();
+    }
+
+    private static String buildIncompleteReviewLoopSummary(
+            String code,
+            List<StageResult> reviews,
+            int round,
+            int failedCount,
+            int missingVerdictCount
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("> **Not Fully Reviewed (Round ").append(round).append("):** ")
+                .append("Independent consensus was not established (")
+                .append(failedCount).append(" reviewer stage(s) failed, ")
+                .append(missingVerdictCount).append(" omitted an explicit verdict).\n\n");
+        sb.append(code).append("\n\n---\n\n### Reviewer Status\n");
+        for (StageResult r : reviews) {
+            String status = !r.isSuccess()
+                    ? "FAILED (" + (r.response() != null ? r.response().errorMessage() : "error") + ")"
+                    : (r.verdict().isBlank() ? "NO EXPLICIT VERDICT" : r.verdict());
+            sb.append("- **").append(r.provider().getFullName()).append("** (")
+                    .append(r.roleDescription()).append("): `").append(status).append("`\n");
+        }
+        return sb.toString();
+    }
+
+    private static String buildUnreviewedFinalRevisionSummary(String code, int maxRounds) {
+        return "> **Not Fully Reviewed (Max Review Rounds Reached — Round " + (maxRounds + 1)
+                + " Final Revision Unverified):** The Coder applied reviewer feedback from Round " + maxRounds
+                + ", but this final revision has not undergone an additional independent review pass.\n\n"
+                + code;
     }
 
     private static String cancelledSummary(List<StageResult> stages) {

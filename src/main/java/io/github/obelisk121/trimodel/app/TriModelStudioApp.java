@@ -140,13 +140,14 @@ public final class TriModelStudioApp {
             return;
         }
 
-        // Optional headless server mode (only when --web is explicitly passed)
+        // Optional headless server mode (only when --web is explicitly passed; restricted to loopback)
+        String safeWebHost = io.github.obelisk121.trimodel.provider.HttpTransport.isLoopbackHost(host) ? host : "127.0.0.1";
         Path localDev = Path.of(System.getProperty("user.dir", "."), "src/main/resources/webapp").toAbsolutePath().normalize();
         Path devWebRoot = Files.isDirectory(localDev) ? localDev : null;
         TriModelStudioServer studioServer = new TriModelStudioServer(
-                host, port, configStore, workspaceService, null, devWebRoot);
+                safeWebHost, port, configStore, workspaceService, null, devWebRoot);
         studioServer.start();
-        System.out.println("Tri-Model AI Studio headless server listening on " + studioServer.getBaseUrl());
+        System.out.println("Tri-Model AI Studio headless server listening — open launch link: " + studioServer.getLaunchUrl());
 
         CountDownLatch keepAlive = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

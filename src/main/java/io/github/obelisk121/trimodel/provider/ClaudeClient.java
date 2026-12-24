@@ -118,7 +118,13 @@ public final class ClaudeClient implements ModelClient {
         root.addProperty("max_tokens", request.maxOutputTokens());
 
         if (!request.systemPrompt().isBlank()) {
-            root.addProperty("system", request.systemPrompt());
+            if (request.systemPrompt().length() >= 3_500) {
+                JsonArray sysBlocks = new JsonArray();
+                sysBlocks.add(buildCacheableTextBlock(request.systemPrompt(), true));
+                root.add("system", sysBlocks);
+            } else {
+                root.addProperty("system", request.systemPrompt());
+            }
         }
 
         JsonArray messages = new JsonArray();
@@ -135,9 +141,51 @@ public final class ClaudeClient implements ModelClient {
             lastRole = role;
         }
 
-        appendOrMergeMessage(messages, "user", request.userPrompt(), lastRole);
+        appendUserPromptWithOptionalCachePrefix(messages, request.userPrompt(), lastRole);
         root.add("messages", messages);
         return root;
+    }
+
+    private static JsonObject buildCacheableTextBlock(String text, boolean cacheEphemeral) {
+        JsonObject block = new JsonObject();
+        block.addProperty("type", "text");
+        block.addProperty("text", text);
+        if (cacheEphemeral) {
+            JsonObject cc = new JsonObject();
+            cc.addProperty("type", "ephemeral");
+            block.add("cache_control", cc);
+        }
+        return block;
+    }
+
+    private static void appendUserPromptWithOptionalCachePrefix(JsonArray messages, String userPrompt, String lastRole) {
+        int splitIdx = findSharedContextPrefixEnd(userPrompt);
+        if (splitIdx >= 3_500 && !"user".equals(lastRole)) {
+            String sharedPrefix = userPrompt.substring(0, splitIdx);
+            String stageSpecificSuffix = userPrompt.substring(splitIdx).stripLeading();
+            JsonObject m = new JsonObject();
+            m.addProperty("role", "user");
+            JsonArray blocks = new JsonArray();
+            blocks.add(buildCacheableTextBlock(sharedPrefix, true));
+            if (!stageSpecificSuffix.isEmpty()) {
+                blocks.add(buildCacheableTextBlock(stageSpecificSuffix, false));
+            }
+            m.add("content", blocks);
+            messages.add(m);
+            return;
+        }
+        appendOrMergeMessage(messages, "user", userPrompt, lastRole);
+    }
+
+    static int findSharedContextPrefixEnd(String prompt) {
+        if (prompt == null || prompt.length() < 3_500) {
+            return -1;
+        }
+        int marker = prompt.indexOf("<!-- TRIMODEL_SHARED_CONTEXT_END -->");
+        if (marker > 0) {
+            return marker;
+        }
+        return -1;
     }
 
     private static void appendOrMergeMessage(JsonArray messages, String role, String content, String lastRole) {
@@ -160,6 +208,7 @@ public final class ClaudeClient implements ModelClient {
             if (resolvedModel.isBlank()) {
                 resolvedModel = modelId;
             }
+            String stopReason = HttpTransport.getString(root, "stop_reason");
 
             StringBuilder textOut = new StringBuilder();
             StringBuilder thinkingOut = new StringBuilder();
@@ -186,18 +235,35 @@ public final class ClaudeClient implements ModelClient {
 
             long inputTokens = 0;
             long outputTokens = 0;
+            long cachedInputTokens = 0;
             if (root.has("usage") && root.get("usage").isJsonObject()) {
                 JsonObject usage = root.getAsJsonObject("usage");
-                inputTokens = HttpTransport.getLong(usage, "input_tokens");
+                long uncachedInput = HttpTransport.getLong(usage, "input_tokens");
+                long cacheCreate = HttpTransport.getLong(usage, "cache_creation_input_tokens");
+                cachedInputTokens = HttpTransport.getLong(usage, "cache_read_input_tokens");
+                inputTokens = uncachedInput + cacheCreate + cachedInputTokens;
                 outputTokens = HttpTransport.getLong(usage, "output_tokens");
+            }
+
+            if ("refusal".equalsIgnoreCase(stopReason)) {
+                return ModelResponse.error(ModelProviderType.CLAUDE, resolvedModel,
+                        "Claude refused the request (stop_reason: refusal).", latencyMs);
+            }
+            if ("max_tokens".equalsIgnoreCase(stopReason)
+                    || "model_context_window_exceeded".equalsIgnoreCase(stopReason)) {
+                return ModelResponse.error(ModelProviderType.CLAUDE, resolvedModel,
+                        "Claude response was cut off at the token limit (stop_reason: " + stopReason
+                                + ", output_tokens=" + outputTokens
+                                + "). Increase Max Output Tokens in Settings.", latencyMs);
             }
 
             if (textOut.isEmpty()) {
                 return ModelResponse.error(ModelProviderType.CLAUDE, resolvedModel,
-                        "Claude returned an empty response.", latencyMs);
+                        "Claude returned an empty response"
+                                + (stopReason.isBlank() ? "." : " (stop_reason: " + stopReason + ")."), latencyMs);
             }
             return ModelResponse.ok(ModelProviderType.CLAUDE, resolvedModel,
-                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, latencyMs);
+                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, cachedInputTokens, latencyMs);
         } catch (Exception e) {
             return ModelResponse.error(ModelProviderType.CLAUDE, modelId,
                     "Failed to parse Claude response: " + e.getMessage(), latencyMs);

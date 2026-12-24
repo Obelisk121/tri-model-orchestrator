@@ -64,7 +64,7 @@ public final class TriModelSettings implements PersistentStateComponent<TriModel
         public boolean councilCrossCritique = true;
         public AgentSkillConfig agentSkills = AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE);
         public int requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
-        public int maxOutputTokens = 8192;
+        public int maxOutputTokens = 24576;
         public String customSystemInstructions = "";
     }
 

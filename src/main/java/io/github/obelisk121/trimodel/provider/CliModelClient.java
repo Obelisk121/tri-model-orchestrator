@@ -53,10 +53,17 @@ public final class CliModelClient implements ModelClient {
     private static final Pattern FILE_HEADER_PROGRESS_PATTERN =
             Pattern.compile("###\\s*FILE:\\s*([^\\r\\n`]+)");
     public static final String CLAUDE_READONLY_ALLOWED_TOOLS =
-            "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
+            "Read(*),Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
     public static final String CLAUDE_WORKTREE_WRITE_ALLOWED_TOOLS =
-            "Read,Glob,Grep,Edit,Write,MultiEdit,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
-    public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
+            "Read(*),Glob,Grep,Edit(*),Write(*),MultiEdit,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
+    public static final String CLAUDE_SECRET_READ_DENY_RULES =
+            "Read(./.env),Read(./.env.*),Read(**/.env),Read(**/.env.*),Read(**/*.pem),Read(**/*.key),Read(**/*id_rsa*),Read(**/*id_ed25519*)";
+    public static final String CLAUDE_DISALLOWED_WRITE_TOOLS =
+            "Write,Edit,NotebookEdit," + CLAUDE_SECRET_READ_DENY_RULES;
+    public static final String CLAUDE_SANDBOX_SETTINGS_JSON =
+            "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true,"
+                    + "\"deny\":[\"Read(./.env)\",\"Read(./.env.*)\",\"Read(**/.env)\",\"Read(**/.env.*)\","
+                    + "\"Read(**/*.pem)\",\"Read(**/*.key)\",\"Read(**/*id_rsa*)\",\"Read(**/*id_ed25519*)\"]}}";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
     public static final int MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000;
     public static final int DEFAULT_STARTUP_ACK_TIMEOUT_SECONDS = 55;
@@ -68,6 +75,7 @@ public final class CliModelClient implements ModelClient {
     private static volatile long cachedBinDirectoriesNanos = 0L;
     private static final Map<String, String> RESOLVED_EXECUTABLE_CACHE = new ConcurrentHashMap<>();
     private static final Map<String, Boolean> CLAUDE_PARTIAL_MSG_SUPPORT_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, String> CLI_HELP_TEXT_CACHE = new ConcurrentHashMap<>();
     private static volatile long resolvedExecutableCacheNanos = 0L;
 
     public enum AuthState {
@@ -208,6 +216,7 @@ public final class CliModelClient implements ModelClient {
             int insertIdx = verboseIdx >= 0 ? verboseIdx + 1 : parsedArgs.size();
             parsedArgs.add(insertIdx, "--include-partial-messages");
         }
+        filterUnsupportedCliFlags(canonicalExe, resolvedExe, parsedArgs);
         CliExecutionPlan execPlan = prepareProcessArgsAndStdin(canonicalExe, parsedArgs, combinedPrompt);
         command.addAll(execPlan.args());
 
@@ -1104,6 +1113,11 @@ public final class CliModelClient implements ModelClient {
             if (isPrintMode && !out.contains("--no-session-persistence")) {
                 out.add(insertPos++, "--no-session-persistence");
             }
+            if (isPrintMode && !containsFlag(out, "--setting-sources", "--bare")) {
+                // Prevent untrusted opened repositories from executing project-defined .claude/ hooks or .mcp.json servers
+                out.add(insertPos++, "--setting-sources");
+                out.add(insertPos++, "user");
+            }
             if (concreteModel && !containsFlag(out, "--model", "-m")) {
                 out.add(insertPos++, "--model");
                 out.add(insertPos++, selectedModelId.trim());
@@ -1111,6 +1125,10 @@ public final class CliModelClient implements ModelClient {
             if (!cleanDirs.isEmpty()) {
                 if (!out.contains("--disable-slash-commands")) {
                     out.add(insertPos++, "--disable-slash-commands");
+                }
+                if (!containsFlag(out, "--settings", "--dangerously-skip-permissions")) {
+                    out.add(insertPos++, "--settings");
+                    out.add(insertPos++, CLAUDE_SANDBOX_SETTINGS_JSON);
                 }
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
                 for (String dir : cleanDirs) {
@@ -1158,6 +1176,7 @@ public final class CliModelClient implements ModelClient {
             // so --effort MUST NOT be combined with --model (agy rejects "--model <m> --effort <e>" with exit code 1).
             // Default all agy runs to --output-format stream-json so every thought/tool/response step streams NDJSON
             // heartbeats to stdout, reports token usage, and separates thinking summaries cleanly.
+            String targetAgyMode = allowDirectWorkspaceEdits ? "auto" : "plan";
             boolean hasPromptPlaceholder = out.stream().anyMatch(t -> t.contains("{prompt}"));
             boolean hasStreamJsonInput = "stream-json".equalsIgnoreCase(getFlagValue(out, "--input-format"));
             if (out.isEmpty() || (!hasPromptPlaceholder && !hasStreamJsonInput)) {
@@ -1165,6 +1184,8 @@ public final class CliModelClient implements ModelClient {
                 agyArgs.add("--output-format");
                 agyArgs.add("stream-json");
                 agyArgs.add("--disable-slash-commands");
+                agyArgs.add("--mode");
+                agyArgs.add(targetAgyMode);
                 if (concreteModel) {
                     agyArgs.add("--model");
                     agyArgs.add(selectedModelId.trim());
@@ -1208,6 +1229,11 @@ public final class CliModelClient implements ModelClient {
             if (!out.contains("--disable-slash-commands")) {
                 int slashInsertPos = findAgyFlagInsertIndex(out);
                 out.add(slashInsertPos, "--disable-slash-commands");
+            }
+            if (!containsFlag(out, "--mode", "--dangerously-skip-permissions")) {
+                int modeInsertPos = findAgyFlagInsertIndex(out);
+                out.add(modeInsertPos++, "--mode");
+                out.add(modeInsertPos, targetAgyMode);
             }
             if (!cleanDirs.isEmpty()) {
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
@@ -1937,6 +1963,24 @@ public final class CliModelClient implements ModelClient {
         env.put("DISABLE_AUTOUPDATER", "1");
     }
 
+    static String getCachedCliHelpText(String resolvedExe) {
+        if (resolvedExe == null || resolvedExe.isBlank()) {
+            return "";
+        }
+        String cached = CLI_HELP_TEXT_CACHE.get(resolvedExe);
+        if (cached != null) {
+            return cached;
+        }
+        String combined = "";
+        try {
+            CliCommandResult res = runUtilityCommand(resolvedExe, List.of("--help"), 3, () -> false);
+            combined = (res.stdout() + "\n" + res.stderr());
+        } catch (Throwable ignored) {
+        }
+        CLI_HELP_TEXT_CACHE.put(resolvedExe, combined);
+        return combined;
+    }
+
     static boolean supportsClaudePartialMessages(String resolvedExe) {
         if (resolvedExe == null || resolvedExe.isBlank()) {
             return false;
@@ -1945,15 +1989,56 @@ public final class CliModelClient implements ModelClient {
         if (cached != null) {
             return cached;
         }
-        boolean supported = false;
-        try {
-            CliCommandResult res = runUtilityCommand(resolvedExe, List.of("--help"), 3, () -> false);
-            String combined = (res.stdout() + "\n" + res.stderr());
-            supported = combined.contains("--include-partial-messages");
-        } catch (Throwable ignored) {
-        }
+        boolean supported = getCachedCliHelpText(resolvedExe).contains("--include-partial-messages");
         CLAUDE_PARTIAL_MSG_SUPPORT_CACHE.put(resolvedExe, supported);
         return supported;
+    }
+
+    static void filterUnsupportedCliFlags(String canonicalExe, String resolvedExe, List<String> args) {
+        if (args == null || args.isEmpty() || resolvedExe == null || resolvedExe.isBlank()) {
+            return;
+        }
+        if (!"claude".equals(canonicalExe) && !"agy".equals(canonicalExe)) {
+            return;
+        }
+        String help = getCachedCliHelpText(resolvedExe);
+        // Only treat --help output as authoritative if it is an actual CLI usage/options banner
+        // (avoids stripping flags on mock test scripts that ignore --help).
+        boolean authoritativeHelp = help.contains("--output-format")
+                || help.contains("--model")
+                || help.contains("Usage:")
+                || help.contains("Options:");
+        if (!authoritativeHelp) {
+            return;
+        }
+        if ("claude".equals(canonicalExe)) {
+            if (!help.contains("--setting-sources")) {
+                removeFlagWithValue(args, "--setting-sources");
+            }
+            if (!help.contains("--settings")) {
+                removeFlagWithValue(args, "--settings");
+            }
+        } else if ("agy".equals(canonicalExe)) {
+            if (!help.contains("--mode")) {
+                removeFlagWithValue(args, "--mode");
+            }
+        }
+    }
+
+    private static void removeFlagWithValue(List<String> args, String flag) {
+        for (int i = 0; i < args.size(); ) {
+            String tok = args.get(i);
+            if (flag.equals(tok)) {
+                args.remove(i);
+                if (i < args.size() && !args.get(i).startsWith("-")) {
+                    args.remove(i);
+                }
+            } else if (tok.startsWith(flag + "=")) {
+                args.remove(i);
+            } else {
+                i++;
+            }
+        }
     }
 
     private static void emitProgressSafe(Consumer<ModelProgressEvent> listener, ModelProgressEvent event) {

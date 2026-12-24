@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,17 +35,39 @@ public final class SecretStorageService {
     private static final AtomicBoolean CACHE_LOADED = new AtomicBoolean(false);
     private static final Object FILE_LOCK = new Object();
     private static volatile Path standaloneSecretsFile = null;
+    private static volatile boolean standaloneKeychainActive = false;
 
     private SecretStorageService() {
     }
 
+    public static boolean isUsingOsKeychain() {
+        return getIntelliJApplication() != null || standaloneKeychainActive;
+    }
+
     /**
-     * Enables persistent owner-only (0600) credential storage for the standalone desktop/web application.
+     * Enables persistent credential storage for the standalone desktop/web application,
+     * preferring the native OS Keychain (macOS Keychain, Linux Secret Service, or Windows Credential Vault)
+     * and migrating any legacy 0600 secrets.json entries automatically.
      */
     public static void enableStandaloneFileStore(Path secretsFile) {
         synchronized (FILE_LOCK) {
             standaloneSecretsFile = secretsFile;
+            boolean keychainReady = probeOsKeychainAvailable();
+            standaloneKeychainActive = keychainReady;
+
+            if (keychainReady) {
+                for (ModelProviderType type : ModelProviderType.values()) {
+                    for (String slot : new String[]{apiKeySlot(type), oauthSecretSlot(type), oauthTokenSlot(type)}) {
+                        String kcVal = readFromOsKeychain(slot);
+                        if (kcVal != null && !kcVal.isBlank()) {
+                            CACHE.put(slot, kcVal.trim());
+                        }
+                    }
+                }
+            }
+
             if (secretsFile != null && Files.isRegularFile(secretsFile)) {
+                boolean migratedAll = keychainReady;
                 try {
                     String raw = Files.readString(secretsFile, StandardCharsets.UTF_8);
                     JsonElement parsed = JsonParser.parseString(raw);
@@ -52,9 +75,18 @@ public final class SecretStorageService {
                         JsonObject obj = parsed.getAsJsonObject();
                         for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
                             if (entry.getValue() != null && entry.getValue().isJsonPrimitive()) {
-                                CACHE.put(entry.getKey(), entry.getValue().getAsString().trim());
+                                String val = entry.getValue().getAsString().trim();
+                                if (!val.isEmpty()) {
+                                    CACHE.put(entry.getKey(), val);
+                                    if (keychainReady && !writeToOsKeychain(entry.getKey(), val)) {
+                                        migratedAll = false;
+                                    }
+                                }
                             }
                         }
+                    }
+                    if (keychainReady && migratedAll) {
+                        Files.deleteIfExists(secretsFile);
                     }
                 } catch (Exception ignored) {
                 }
@@ -102,7 +134,7 @@ public final class SecretStorageService {
     }
 
     /**
-     * Resolves an API key from PasswordSafe / local store first, then falls back to standard environment variables.
+     * Resolves an API key from PasswordSafe / OS Keychain first, then falls back to standard environment variables.
      */
     public static String resolveApiKey(ModelProviderType provider) {
         String stored = getStoredApiKey(provider);
@@ -160,6 +192,13 @@ public final class SecretStorageService {
         if (CACHE.containsKey(slot)) {
             return CACHE.getOrDefault(slot, "");
         }
+        if (standaloneKeychainActive) {
+            String kc = readFromOsKeychain(slot);
+            if (kc != null && !kc.isBlank()) {
+                CACHE.put(slot, kc.trim());
+                return kc.trim();
+            }
+        }
         Object app = getIntelliJApplication();
         if (app == null) {
             return "";
@@ -193,7 +232,15 @@ public final class SecretStorageService {
 
         Path targetFile = standaloneSecretsFile;
         if (targetFile != null) {
-            persistStandaloneSecretsFile(targetFile);
+            boolean savedInKeychain = standaloneKeychainActive && writeToOsKeychain(slot, normalized);
+            if (!savedInKeychain) {
+                persistStandaloneSecretsFile(targetFile);
+            } else {
+                try {
+                    Files.deleteIfExists(targetFile);
+                } catch (IOException ignored) {
+                }
+            }
         }
 
         Object app = getIntelliJApplication();
@@ -220,6 +267,143 @@ public final class SecretStorageService {
         if (!executeOnIntelliJPooledThread(app, writer)) {
             writer.run();
         }
+    }
+
+    private static boolean probeOsKeychainAvailable() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (os.contains("mac") || os.contains("darwin")) {
+            return Files.isExecutable(Path.of("/usr/bin/security"));
+        }
+        if (os.contains("linux")) {
+            String dbus = System.getenv("DBUS_SESSION_BUS_ADDRESS");
+            if (dbus == null || dbus.isBlank()) {
+                return false;
+            }
+            return Files.isExecutable(Path.of("/usr/bin/secret-tool"))
+                    || io.github.obelisk121.trimodel.provider.CliModelClient.resolveExecutable("secret-tool") != null;
+        }
+        if (os.contains("win")) {
+            return io.github.obelisk121.trimodel.provider.CliModelClient.resolveExecutable("powershell.exe") != null;
+        }
+        return false;
+    }
+
+    private static String readFromOsKeychain(String slot) {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        try {
+            if (os.contains("mac") || os.contains("darwin")) {
+                ProcessResult r = runKeychainCmd(
+                        List.of("/usr/bin/security", "find-generic-password", "-s", SUBSYSTEM, "-a", slot, "-w"),
+                        null, Map.of());
+                return r.exitCode == 0 ? r.stdout.trim() : "";
+            }
+            if (os.contains("linux")) {
+                String bin = io.github.obelisk121.trimodel.provider.CliModelClient.resolveExecutable("secret-tool");
+                if (bin == null) bin = "/usr/bin/secret-tool";
+                ProcessResult r = runKeychainCmd(
+                        List.of(bin, "lookup", "service", SUBSYSTEM, "account", slot),
+                        null, Map.of());
+                return r.exitCode == 0 ? r.stdout.trim() : "";
+            }
+            if (os.contains("win")) {
+                String ps = "$ErrorActionPreference='Stop'; "
+                        + "[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime]; "
+                        + "$v=New-Object Windows.Security.Credentials.PasswordVault; "
+                        + "try { $c=$v.Retrieve('" + SUBSYSTEM + "',$env:TRIMODEL_SLOT); $c.RetrievePassword(); Write-Output $c.Password } catch { exit 1 }";
+                ProcessResult r = runKeychainCmd(
+                        List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps),
+                        null, Map.of("TRIMODEL_SLOT", slot));
+                return r.exitCode == 0 ? r.stdout.trim() : "";
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private static boolean writeToOsKeychain(String slot, String value) {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        try {
+            if (os.contains("mac") || os.contains("darwin")) {
+                if (value == null || value.isEmpty()) {
+                    runKeychainCmd(List.of("/usr/bin/security", "delete-generic-password", "-s", SUBSYSTEM, "-a", slot),
+                            null, Map.of());
+                    return true;
+                }
+                // Pipe subcommand via `security -i` stdin so the API key never appears in `ps` process argv
+                String cmdLine = "add-generic-password -U -s \"" + escapeQuotes(SUBSYSTEM)
+                        + "\" -a \"" + escapeQuotes(slot)
+                        + "\" -w \"" + escapeQuotes(value) + "\"\n";
+                ProcessResult r = runKeychainCmd(List.of("/usr/bin/security", "-i"), cmdLine, Map.of());
+                return r.exitCode == 0;
+            }
+            if (os.contains("linux")) {
+                String bin = io.github.obelisk121.trimodel.provider.CliModelClient.resolveExecutable("secret-tool");
+                if (bin == null) bin = "/usr/bin/secret-tool";
+                if (value == null || value.isEmpty()) {
+                    runKeychainCmd(List.of(bin, "clear", "service", SUBSYSTEM, "account", slot), null, Map.of());
+                    return true;
+                }
+                ProcessResult r = runKeychainCmd(
+                        List.of(bin, "store", "--label=Tri-Model AI Orchestrator", "service", SUBSYSTEM, "account", slot),
+                        value, Map.of());
+                return r.exitCode == 0;
+            }
+            if (os.contains("win")) {
+                if (value == null || value.isEmpty()) {
+                    String delPs = "[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime]; "
+                            + "$v=New-Object Windows.Security.Credentials.PasswordVault; "
+                            + "try { $c=$v.Retrieve('" + SUBSYSTEM + "',$env:TRIMODEL_SLOT); $v.Remove($c) } catch {}";
+                    runKeychainCmd(List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", delPs),
+                            null, Map.of("TRIMODEL_SLOT", slot));
+                    return true;
+                }
+                String addPs = "$ErrorActionPreference='Stop'; "
+                        + "$sec=[Console]::In.ReadToEnd(); "
+                        + "[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime]; "
+                        + "$v=New-Object Windows.Security.Credentials.PasswordVault; "
+                        + "try { $old=$v.Retrieve('" + SUBSYSTEM + "',$env:TRIMODEL_SLOT); $v.Remove($old) } catch {}; "
+                        + "$v.Add((New-Object Windows.Security.Credentials.PasswordCredential('" + SUBSYSTEM + "',$env:TRIMODEL_SLOT,$sec)))";
+                ProcessResult r = runKeychainCmd(
+                        List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", addPs),
+                        value, Map.of("TRIMODEL_SLOT", slot));
+                return r.exitCode == 0;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static String escapeQuotes(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    private record ProcessResult(int exitCode, String stdout) {
+    }
+
+    private static ProcessResult runKeychainCmd(List<String> cmd, String stdinPayload, Map<String, String> extraEnv)
+            throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(false);
+        if (extraEnv != null && !extraEnv.isEmpty()) {
+            pb.environment().putAll(extraEnv);
+        }
+        Process p = pb.start();
+        if (stdinPayload != null) {
+            try (var os = p.getOutputStream()) {
+                os.write(stdinPayload.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            }
+        } else {
+            p.getOutputStream().close();
+        }
+        byte[] outBytes = p.getInputStream().readAllBytes();
+        p.getErrorStream().readAllBytes();
+        boolean done = p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS);
+        if (!done) {
+            p.destroyForcibly();
+            return new ProcessResult(-1, "");
+        }
+        return new ProcessResult(p.exitValue(), new String(outBytes, StandardCharsets.UTF_8));
     }
 
     private static void persistStandaloneSecretsFile(Path targetFile) {

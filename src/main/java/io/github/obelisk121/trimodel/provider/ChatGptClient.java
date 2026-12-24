@@ -178,9 +178,15 @@ public final class ChatGptClient implements ModelClient {
             if (resolvedModel.isBlank()) {
                 resolvedModel = modelId;
             }
+            String status = HttpTransport.getString(root, "status");
+            String incompleteReason = "";
+            if (root.has("incomplete_details") && root.get("incomplete_details").isJsonObject()) {
+                incompleteReason = HttpTransport.getString(root.getAsJsonObject("incomplete_details"), "reason");
+            }
 
             StringBuilder textOut = new StringBuilder();
             StringBuilder thinkingOut = new StringBuilder();
+            StringBuilder refusalOut = new StringBuilder();
 
             String topOutputText = HttpTransport.getString(root, "output_text");
             if (!topOutputText.isBlank()) {
@@ -193,17 +199,22 @@ public final class ChatGptClient implements ModelClient {
                     JsonObject item = itemEl.getAsJsonObject();
                     String type = HttpTransport.getString(item, "type");
                     if ("message".equals(type) && item.has("content") && item.get("content").isJsonArray()) {
-                        if (topOutputText.isBlank()) {
-                            for (JsonElement partEl : item.getAsJsonArray("content")) {
-                                if (!partEl.isJsonObject()) continue;
-                                JsonObject part = partEl.getAsJsonObject();
-                                String partType = HttpTransport.getString(part, "type");
-                                if ("output_text".equals(partType) || "text".equals(partType)) {
-                                    String t = HttpTransport.getString(part, "text");
-                                    if (!t.isEmpty()) {
-                                        if (!textOut.isEmpty()) textOut.append("\n");
-                                        textOut.append(t);
-                                    }
+                        for (JsonElement partEl : item.getAsJsonArray("content")) {
+                            if (!partEl.isJsonObject()) continue;
+                            JsonObject part = partEl.getAsJsonObject();
+                            String partType = HttpTransport.getString(part, "type");
+                            if ("refusal".equals(partType)) {
+                                String ref = HttpTransport.getString(part, "refusal");
+                                if (ref.isBlank()) ref = HttpTransport.getString(part, "text");
+                                if (!ref.isBlank()) {
+                                    if (!refusalOut.isEmpty()) refusalOut.append(" ");
+                                    refusalOut.append(ref);
+                                }
+                            } else if (topOutputText.isBlank() && ("output_text".equals(partType) || "text".equals(partType))) {
+                                String t = HttpTransport.getString(part, "text");
+                                if (!t.isEmpty()) {
+                                    if (!textOut.isEmpty()) textOut.append("\n");
+                                    textOut.append(t);
                                 }
                             }
                         }
@@ -223,10 +234,34 @@ public final class ChatGptClient implements ModelClient {
 
             long inputTokens = 0;
             long outputTokens = 0;
+            long cachedInputTokens = 0;
             if (root.has("usage") && root.get("usage").isJsonObject()) {
                 JsonObject usage = root.getAsJsonObject("usage");
                 inputTokens = HttpTransport.getLong(usage, "input_tokens");
                 outputTokens = HttpTransport.getLong(usage, "output_tokens");
+                if (usage.has("input_tokens_details") && usage.get("input_tokens_details").isJsonObject()) {
+                    cachedInputTokens = HttpTransport.getLong(usage.getAsJsonObject("input_tokens_details"), "cached_tokens");
+                }
+            }
+
+            if (!refusalOut.isEmpty()) {
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI refused the request: " + refusalOut, latencyMs);
+            }
+            if ("incomplete".equalsIgnoreCase(status) || !incompleteReason.isBlank()) {
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI response was cut off before completion (status: "
+                                + (status.isBlank() ? "incomplete" : status)
+                                + (incompleteReason.isBlank() ? "" : ", reason: " + incompleteReason)
+                                + "). Increase Max Output Tokens in Settings.", latencyMs);
+            }
+            if ("failed".equalsIgnoreCase(status) || "cancelled".equalsIgnoreCase(status)) {
+                String errDetail = "";
+                if (root.has("error") && root.get("error").isJsonObject()) {
+                    errDetail = HttpTransport.getString(root.getAsJsonObject("error"), "message");
+                }
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI Responses API status=" + status + (errDetail.isBlank() ? "" : ": " + errDetail), latencyMs);
             }
 
             if (textOut.isEmpty()) {
@@ -234,7 +269,7 @@ public final class ChatGptClient implements ModelClient {
                         "OpenAI Responses API returned no text content.", latencyMs);
             }
             return ModelResponse.ok(ModelProviderType.CHATGPT, resolvedModel,
-                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, latencyMs);
+                    textOut.toString(), thinkingOut.toString(), inputTokens, outputTokens, cachedInputTokens, latencyMs);
         } catch (Exception e) {
             return ModelResponse.error(ModelProviderType.CHATGPT, modelId,
                     "Failed to parse OpenAI response: " + e.getMessage(), latencyMs);
@@ -250,11 +285,15 @@ public final class ChatGptClient implements ModelClient {
             }
 
             String content = "";
+            String finishReason = "";
+            String refusal = "";
             if (root.has("choices") && root.get("choices").isJsonArray()
                     && !root.getAsJsonArray("choices").isEmpty()) {
                 JsonObject first = root.getAsJsonArray("choices").get(0).getAsJsonObject();
+                finishReason = HttpTransport.getString(first, "finish_reason");
                 if (first.has("message") && first.get("message").isJsonObject()) {
                     JsonObject msg = first.getAsJsonObject("message");
+                    refusal = HttpTransport.getString(msg, "refusal");
                     if (msg.has("content") && msg.get("content").isJsonPrimitive()) {
                         content = msg.get("content").getAsString();
                     } else if (msg.has("content") && msg.get("content").isJsonArray()) {
@@ -275,10 +314,28 @@ public final class ChatGptClient implements ModelClient {
 
             long inputTokens = 0;
             long outputTokens = 0;
+            long cachedInputTokens = 0;
             if (root.has("usage") && root.get("usage").isJsonObject()) {
                 JsonObject usage = root.getAsJsonObject("usage");
                 inputTokens = HttpTransport.getLong(usage, "prompt_tokens");
                 outputTokens = HttpTransport.getLong(usage, "completion_tokens");
+                if (usage.has("prompt_tokens_details") && usage.get("prompt_tokens_details").isJsonObject()) {
+                    cachedInputTokens = HttpTransport.getLong(usage.getAsJsonObject("prompt_tokens_details"), "cached_tokens");
+                }
+            }
+
+            if (!refusal.isBlank()) {
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI refused the request: " + refusal, latencyMs);
+            }
+            if ("length".equalsIgnoreCase(finishReason)) {
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI Chat Completions output was cut off at max_completion_tokens (finish_reason: length). Increase Max Output Tokens in Settings.",
+                        latencyMs);
+            }
+            if ("content_filter".equalsIgnoreCase(finishReason)) {
+                return ModelResponse.error(ModelProviderType.CHATGPT, resolvedModel,
+                        "OpenAI blocked response (finish_reason: content_filter).", latencyMs);
             }
 
             if (content.isBlank()) {
@@ -286,7 +343,7 @@ public final class ChatGptClient implements ModelClient {
                         "OpenAI Chat Completions returned empty content.", latencyMs);
             }
             return ModelResponse.ok(ModelProviderType.CHATGPT, resolvedModel,
-                    content, "", inputTokens, outputTokens, latencyMs);
+                    content, "", inputTokens, outputTokens, cachedInputTokens, latencyMs);
         } catch (Exception e) {
             return ModelResponse.error(ModelProviderType.CHATGPT, modelId,
                     "Failed to parse Chat Completions response: " + e.getMessage(), latencyMs);

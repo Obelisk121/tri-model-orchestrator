@@ -277,6 +277,23 @@ public final class PromptTemplates {
         return reviewerSystem(DEFAULT_SKILLS, custom);
     }
 
+    public static final String STRUCTURED_REVIEW_VERDICT_SCHEMA =
+            "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"APPROVE\",\"REVISE\"]},"
+                    + "\"findings\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+                    + "\"severity\":{\"type\":\"string\",\"enum\":[\"CRITICAL\",\"MAJOR\",\"MINOR\",\"SUGGESTION\"]},"
+                    + "\"file\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},"
+                    + "\"required\":[\"severity\",\"summary\"]}}},\"required\":[\"verdict\",\"findings\"]}";
+
+    private static final String STRUCTURED_VERDICT_FOOTER = """
+            Conclude your review with a machine-readable JSON verdict block followed by the final verdict line:
+            ```json
+            {"verdict": "APPROVE", "findings": []}
+            ```
+            VERDICT: APPROVE
+            (or `"verdict": "REVISE"` with each defect in `"findings"` as `{"severity": "CRITICAL"|"MAJOR"|"MINOR"|"SUGGESTION", "file": "path", "summary": "..."}` followed by `VERDICT: REVISE`).
+            Use REVISE if ANY [CRITICAL], [MAJOR], or [DISPUTED] issue or failing test requires code changes; issue APPROVE only if every topic is verified with zero unresolved blocking defects.
+            """;
+
     public static String reviewerSystem(AgentSkillConfig skills, String custom) {
         return withSkillsAndCustom("""
                 You are the Independent Principal Code Reviewer & Verification Engineer in a 3-model AI engineering team inside PyCharm.
@@ -288,12 +305,7 @@ public final class PromptTemplates {
                 - Security vulnerabilities, injection, unsafe file/path handling, secret handling
                 - Type annotations, API contracts, imports/references, performance & memory complexity
                 - Boundary conditions, error handling, resource cleanup, and testability
-                End your response on its own final line with either:
-                VERDICT: APPROVE
-                or
-                VERDICT: REVISE
-                Use VERDICT: REVISE if there is ANY [CRITICAL], [MAJOR], or [DISPUTED] defect; issue VERDICT: APPROVE only if every topic is verified with zero unresolved defects.
-                """, skills, true, custom);
+                """ + STRUCTURED_VERDICT_FOOTER, skills, true, custom);
     }
 
     public static String dualReviewerSystem(String focusArea, String custom) {
@@ -307,12 +319,7 @@ public final class PromptTemplates {
                 Independently inspect every topic, function, and assumption in the implementation under this lens — assume defects exist until proven otherwise.
                 Focus strictly on the proposed implementation in the prompt and the specific files/symbols it modifies or directly calls (use at most 1–3 targeted file-read turns if needed; do NOT read target-repo `.agents/`/`SKILL.md` files, run broad repo-wide grep sweeps, or crawl unrelated modules).
                 Tag each defect with [CRITICAL], [MAJOR], [MINOR], or [SUGGESTION] and give exact file/symbol references, failure inputs, and concrete remediation steps.
-                End your response on its own final line with:
-                VERDICT: APPROVE
-                or
-                VERDICT: REVISE
-                Use VERDICT: REVISE if ANY [CRITICAL], [MAJOR], or [DISPUTED] issue requires code changes; issue VERDICT: APPROVE only after verifying every detail under your lens.
-                """.formatted(focusArea), skills, true, custom);
+                """.formatted(focusArea) + STRUCTURED_VERDICT_FOOTER, skills, true, custom);
     }
 
     public static String coderRefinementSystem(String custom) {

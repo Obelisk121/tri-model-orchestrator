@@ -4,8 +4,15 @@
 (() => {
   'use strict';
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '');
   const csrfMeta = document.querySelector('meta[name="trimodel-csrf"]');
-  const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute('content') : '';
+  const CSRF_TOKEN = (urlParams.get('token') || hashParams.get('token') || (csrfMeta ? csrfMeta.getAttribute('content') : '') || '').trim();
+  if (urlParams.has('token') && window.history && typeof window.history.replaceState === 'function') {
+    urlParams.delete('token');
+    const cleanQuery = urlParams.toString();
+    window.history.replaceState(null, '', window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + window.location.hash);
+  }
 
   const state = {
     bootstrap: null,
@@ -678,8 +685,10 @@
           : `Completed ${data.stages ? data.stages.length : 0} stage(s) in ${secs}s`);
     setRunningUi(false, banner);
 
+    const cachedSuffix = data.totalCachedInputTokens > 0 ? ` (${data.totalCachedInputTokens} cached)` : '';
+    const costSuffix = data.formattedCost && data.estimatedCostUsd > 0 ? ` • ${data.formattedCost}` : '';
     $('telemetry-summary').textContent =
-      `${secs}s • ${data.totalInputTokens || 0} in / ${data.totalOutputTokens || 0} out tokens`;
+      `${secs}s • ${data.totalInputTokens || 0} in${cachedSuffix} / ${data.totalOutputTokens || 0} out tokens${costSuffix}`;
     if (typeof data.sessionTurns === 'number') {
       $('session-turns-label').textContent = `Session: ${data.sessionTurns} turn${data.sessionTurns === 1 ? '' : 's'}`;
     }

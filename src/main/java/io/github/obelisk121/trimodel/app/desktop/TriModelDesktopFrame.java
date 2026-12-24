@@ -1632,7 +1632,9 @@ public final class TriModelDesktopFrame extends JFrame {
                 configStore.getAgentSkills(),
                 primaryWorkDir,
                 authDirs,
-                workspaceTreeMd
+                workspaceTreeMd,
+                configStore.getVerificationTestCommand(),
+                configStore.getMaxRunCostUsd()
         );
     }
 
@@ -1917,7 +1919,9 @@ public final class TriModelDesktopFrame extends JFrame {
                 base.agentSkills(),
                 base.workingDirectory(),
                 base.authorizedDirectories(),
-                base.workspaceSummaryMarkdown()
+                base.workspaceSummaryMarkdown(),
+                base.verificationCommand(),
+                base.maxRunCostUsd()
         );
     }
 
@@ -2407,8 +2411,14 @@ public final class TriModelDesktopFrame extends JFrame {
             statusLabel.setForeground(theme.statusOk);
             statusLabel.setText(String.format(Locale.US, "Completed %d stage(s) in %.1fs", result.stages().size(), secs));
         }
-        telemetryLabel.setText(String.format(Locale.US, "%.1fs • %d in / %d out tokens",
-                secs, result.totalInputTokens(), result.totalOutputTokens()));
+        String cachePart = result.totalCachedInputTokens() > 0
+                ? String.format(Locale.US, " (%d cached)", result.totalCachedInputTokens())
+                : "";
+        String costPart = result.estimatedCostUsd() > 0.0
+                ? " • " + result.formattedCostSummary()
+                : "";
+        telemetryLabel.setText(String.format(Locale.US, "%.1fs • %d in%s / %d out tokens%s",
+                secs, result.totalInputTokens(), cachePart, result.totalOutputTokens(), costPart));
 
         if (!wasDedicatedApprovedCoderPass) {
             liveStages.clear();

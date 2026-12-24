@@ -5,7 +5,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SKILLS_DIR="$ROOT_DIR/skills"
 OUT_DIR="$ROOT_DIR/build/agensi-skills"
 
-chmod +x "$SKILLS_DIR"/*/scripts/*.py 2>/dev/null || true
+SHARED_RUNNER="$SKILLS_DIR/.shared/tri_orchestrate.py"
+if [[ -f "$SHARED_RUNNER" ]]; then
+  for target_skill in tri-model-code-pipeline tri-model-adversarial-council tri-model-security-redteam-audit; do
+    cp "$SHARED_RUNNER" "$SKILLS_DIR/$target_skill/scripts/tri_orchestrate.py"
+  done
+fi
+
+chmod +x "$SHARED_RUNNER" "$SKILLS_DIR"/*/scripts/*.py 2>/dev/null || true
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 

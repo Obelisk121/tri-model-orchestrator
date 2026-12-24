@@ -14,7 +14,8 @@ import java.util.regex.Pattern;
  */
 public final class CodeChangeExtractor {
 
-    private static final Pattern FENCE_OPEN = Pattern.compile("^\\s*```\\s*([^\\s`]*)(?:\\s+(.*))?$");
+    private static final Pattern FENCE_OPEN = Pattern.compile("^\\s*(`{3,}|~{3,})\\s*([^\\s`~]*)(?:\\s+(.*))?$");
+    private static final Pattern INNER_TRIPLE_FENCE_WITH_INFO = Pattern.compile("^\\s*```\\s*[A-Za-z0-9_+.-]+.*$");
     private static final Pattern HEADER_FILE = Pattern.compile(
             "^(?:#{1,6}\\s*)?(?:\\*\\*)?(?:FILE|FILEPATH|PATH)\\s*:\\s*`?([^`*\\r\\n]+?)`?(?:\\*\\*)?\\s*$",
             Pattern.CASE_INSENSITIVE
@@ -56,8 +57,11 @@ public final class CodeChangeExtractor {
 
             Matcher fenceMatcher = FENCE_OPEN.matcher(line);
             if (fenceMatcher.matches()) {
-                String infoHead = fenceMatcher.group(1) == null ? "" : fenceMatcher.group(1).trim();
-                String infoRest = fenceMatcher.group(2) == null ? "" : fenceMatcher.group(2).trim();
+                String fenceToken = fenceMatcher.group(1);
+                char fenceChar = fenceToken.charAt(0);
+                int fenceLen = fenceToken.length();
+                String infoHead = fenceMatcher.group(2) == null ? "" : fenceMatcher.group(2).trim();
+                String infoRest = fenceMatcher.group(3) == null ? "" : fenceMatcher.group(3).trim();
 
                 String language = infoHead;
                 String inlinePath = null;
@@ -79,15 +83,44 @@ public final class CodeChangeExtractor {
                     }
                 }
 
+                String candidatePath = firstNonBlank(inlinePath, pendingFilePath);
+                boolean isMarkdownContainer = isMarkdownBlock(language, candidatePath);
+                int nestedTripleDepth = 0;
+                boolean closedFence = false;
+
                 StringBuilder codeBuf = new StringBuilder();
                 i++;
-                while (i < lines.length && !lines[i].trim().startsWith("```")) {
-                    codeBuf.append(lines[i]).append("\n");
+                while (i < lines.length) {
+                    String cur = lines[i];
+                    if (isMarkdownContainer && fenceChar == '`' && fenceLen == 3) {
+                        if (INNER_TRIPLE_FENCE_WITH_INFO.matcher(cur).matches()) {
+                            nestedTripleDepth++;
+                            codeBuf.append(cur).append("\n");
+                            i++;
+                            continue;
+                        }
+                        if (nestedTripleDepth > 0 && isClosingFenceLine(cur, '`', 3)) {
+                            nestedTripleDepth--;
+                            codeBuf.append(cur).append("\n");
+                            i++;
+                            continue;
+                        }
+                    }
+                    if (nestedTripleDepth == 0 && isClosingFenceLine(cur, fenceChar, fenceLen)) {
+                        closedFence = true;
+                        i++;
+                        break;
+                    }
+                    codeBuf.append(cur).append("\n");
                     i++;
                 }
-                // Consume closing fence if present
-                if (i < lines.length && lines[i].trim().startsWith("```")) {
-                    i++;
+
+                pendingFilePath = null;
+                blankLinesSinceHeader = 0;
+
+                // Refuse to extract cut-off / unclosed fenced code blocks so half a file never replaces a full file
+                if (!closedFence) {
+                    continue;
                 }
 
                 String code = codeBuf.toString();
@@ -106,9 +139,7 @@ public final class CodeChangeExtractor {
                     }
                 }
 
-                String resolvedPath = firstNonBlank(inlinePath, pendingFilePath, commentPath);
-                pendingFilePath = null;
-                blankLinesSinceHeader = 0;
+                String resolvedPath = firstNonBlank(inlinePath, candidatePath, commentPath);
 
                 if (!code.isBlank()) {
                     boolean explicit = resolvedPath != null && !resolvedPath.isBlank();
@@ -208,6 +239,37 @@ public final class CodeChangeExtractor {
         if ("ts".equals(l)) return "typescript";
         if ("yml".equals(l)) return "yaml";
         return l;
+    }
+
+    private static boolean isClosingFenceLine(String line, char fenceChar, int minLen) {
+        if (line == null) return false;
+        String trimmedLead = line.stripLeading();
+        int count = 0;
+        while (count < trimmedLead.length() && trimmedLead.charAt(count) == fenceChar) {
+            count++;
+        }
+        if (count < minLen) {
+            return false;
+        }
+        // CommonMark closing code fences may only contain trailing whitespace (never an info string)
+        for (int idx = count; idx < trimmedLead.length(); idx++) {
+            if (!Character.isWhitespace(trimmedLead.charAt(idx))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isMarkdownBlock(String language, String candidatePath) {
+        String normLang = normalizeLanguage(language);
+        if ("markdown".equals(normLang) || "md".equals(normLang) || "mdx".equals(normLang)) {
+            return true;
+        }
+        if (candidatePath != null) {
+            String lower = candidatePath.toLowerCase(java.util.Locale.ROOT);
+            return lower.endsWith(".md") || lower.endsWith(".mdx") || lower.endsWith(".markdown");
+        }
+        return false;
     }
 
     private static String firstNonBlank(String... values) {

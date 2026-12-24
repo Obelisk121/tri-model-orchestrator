@@ -47,8 +47,10 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         public boolean councilCrossCritique = true;
         public AgentSkillConfig agentSkills = AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE);
         public int requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
-        public int maxOutputTokens = 8192;
+        public int maxOutputTokens = 24576;
         public String customSystemInstructions = "";
+        public String verificationTestCommand = "";
+        public double maxRunCostUsd = 0.0;
 
         public String workspaceRoot = "";
         public List<String> authorizedDirectories = new ArrayList<>();
@@ -433,6 +435,24 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         return removed;
     }
 
+    public synchronized String getVerificationTestCommand() {
+        return state.verificationTestCommand == null ? "" : state.verificationTestCommand.trim();
+    }
+
+    public synchronized void setVerificationTestCommand(String cmd) {
+        state.verificationTestCommand = cmd == null ? "" : cmd.trim();
+        saveToDisk();
+    }
+
+    public synchronized double getMaxRunCostUsd() {
+        return Math.max(0.0, state.maxRunCostUsd);
+    }
+
+    public synchronized void setMaxRunCostUsd(double maxUsd) {
+        state.maxRunCostUsd = Math.max(0.0, maxUsd);
+        saveToDisk();
+    }
+
     private static void ensureDefaults(StudioState s) {
         if (s.claude == null) s.claude = ProviderConfig.defaultsFor(ModelProviderType.CLAUDE);
         if (s.chatgpt == null) s.chatgpt = ProviderConfig.defaultsFor(ModelProviderType.CHATGPT);
@@ -455,8 +475,12 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         if (s.requestTimeoutSeconds < 15 || s.requestTimeoutSeconds > 1800) {
             s.requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
         }
-        if (s.maxOutputTokens < 512 || s.maxOutputTokens > 65536) s.maxOutputTokens = 8192;
+        if (s.maxOutputTokens < 512 || s.maxOutputTokens > 131072) s.maxOutputTokens = 24576;
         if (s.customSystemInstructions == null) s.customSystemInstructions = "";
+        if (s.verificationTestCommand == null) s.verificationTestCommand = "";
+        if (s.maxRunCostUsd < 0.0 || Double.isNaN(s.maxRunCostUsd) || Double.isInfinite(s.maxRunCostUsd)) {
+            s.maxRunCostUsd = 0.0;
+        }
         if (s.workspaceRoot == null) s.workspaceRoot = "";
         if (s.authorizedDirectories == null) s.authorizedDirectories = new ArrayList<>();
         if (s.sshProfiles == null) {

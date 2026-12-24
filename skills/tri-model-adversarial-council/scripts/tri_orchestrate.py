@@ -23,8 +23,16 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-VERDICT_RE = re.compile(r"(?im)^\s*VERDICT\s*:\s*(APPROVE|REVISE)\b")
+VERDICT_RE = re.compile(r"(?im)^\s*(?:\*\*)?VERDICT(?:\*\*)?\s*:\s*`?(APPROVE|REVISE)`?\b")
 UNRESOLVED_DEFECT_RE = re.compile(r"\[(CRITICAL|MAJOR|DISPUTED)\]")
+NEGATED_DEFECT_RE = re.compile(
+    r"(?i)\b(?:no|zero|0|without(?:\s+any)?|none\s+of(?:\s+the)?|free\s+of|resolved\s+all|fixed\s+all)"
+    r"(?:\s+(?:remaining|unresolved|open|new|further))?"
+    r"(?:\s+\[(?:CRITICAL|MAJOR|MINOR|SUGGESTION|DISPUTED)\](?:\s*(?:,|/|or|and)\s*\[(?:CRITICAL|MAJOR|MINOR|SUGGESTION|DISPUTED)\])*)"
+)
+JSON_VERDICT_BLOCK_RE = re.compile(r"(?is)```(?:json)?\s*(\{[\s\S]*?\"verdict\"[\s\S]*?\})\s*```")
+ANY_FENCE_RE = re.compile(r"(?s)```.*?```")
+TABLE_DISPUTED_RE = re.compile(r"(?m)\|\s*\[DISPUTED\]\s*\|")
 ANSI_RE = re.compile(r"\x1b\[[;?\d]*[ -/]*[@-~]|\x1b\](?:[^\x07\x1b]|\x1b[^\\])*(?:\x07|\x1b\\)")
 MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000
 FILE_BLOCK_RE = re.compile(
@@ -40,7 +48,17 @@ CODE_OUTPUT_PROTOCOL = """When writing or updating code, output complete, ready-
 Do NOT modify, overwrite, or delete files on disk directly — inspect authorized directories read-only and emit proposed changes in Markdown.
 Avoid placeholder comments like '# ... rest of code ...' — always write complete, working code."""
 
-CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)"
+CLAUDE_READONLY_TOOLS = "Read(*),Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)"
+CLAUDE_DISALLOWED_TOOLS = (
+    "Write,Edit,NotebookEdit,"
+    "Read(./.env),Read(./.env.*),Read(**/.env),Read(**/.env.*),"
+    "Read(**/*.pem),Read(**/*.key),Read(**/*id_rsa*),Read(**/*id_ed25519*)"
+)
+CLAUDE_SANDBOX_SETTINGS_JSON = (
+    '{"permissions":{"blockReadsOutsideWorkingDirectories":true,'
+    '"deny":["Read(./.env)","Read(./.env.*)","Read(**/.env)","Read(**/.env.*)",'
+    '"Read(**/*.pem)","Read(**/*.key)","Read(**/*id_rsa*)","Read(**/*id_ed25519*)"]}}'
+)
 SNAPSHOT_SKIP_DIRS = {
     ".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", "node_modules",
     ".agents", ".claude", ".codex", ".cursor", ".gemini",
@@ -139,17 +157,112 @@ def find_cli(binary: str) -> Optional[str]:
     return shutil.which(binary, path=path_str)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Refusing HTTP redirect ({code}) to protect API credentials", headers, fp
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def get_https_json(url: str, headers: Dict[str, str], timeout_s: int = 3) -> Tuple[int, str]:
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS endpoint: {url}")
+    req_headers = {"Accept": "application/json"}
+    req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return exc.code, err_body
+
+
+def discover_live_api_model(provider: str, api_key: str) -> str:
+    fallbacks = {
+        "claude": "claude-sonnet-5-6",
+        "chatgpt": "gpt-6.2-sol",
+        "gemini": "gemini-3.5-pro",
+    }
+    fallback = fallbacks[provider]
+    if not api_key or os.environ.get("TRIMODEL_SKIP_LIVE_DISCOVERY", "").strip() == "1":
+        return fallback
+    try:
+        if provider == "claude":
+            code, raw = get_https_json(
+                "https://api.anthropic.com/v1/models",
+                {"x-api-key": api_key, "anthropic-version": "2026-10-21"},
+                timeout_s=3,
+            )
+            if 200 <= code < 300:
+                ids = [str(m.get("id") or "") for m in (json.loads(raw).get("data") or []) if isinstance(m, dict)]
+                for pref in ("claude-sonnet-5-6", "claude-sonnet-5", "claude-opus-5", "claude-sonnet-4-6", "claude-sonnet"):
+                    match = next((m for m in ids if m.startswith(pref)), "")
+                    if match:
+                        return match
+        elif provider == "chatgpt":
+            code, raw = get_https_json(
+                "https://api.openai.com/v1/models",
+                {"Authorization": f"Bearer {api_key}"},
+                timeout_s=3,
+            )
+            if 200 <= code < 300:
+                ids = sorted(
+                    (str(m.get("id") or "") for m in (json.loads(raw).get("data") or []) if isinstance(m, dict)),
+                    reverse=True,
+                )
+                for pref in ("gpt-6.3", "gpt-6.2-sol", "gpt-6.2", "gpt-6", "gpt-5.4", "gpt-5.3", "o4", "o3"):
+                    match = next(
+                        (
+                            m for m in ids
+                            if m.startswith(pref)
+                            and not any(x in m for x in ("audio", "realtime", "transcribe", "tts", "image", "embed"))
+                        ),
+                        "",
+                    )
+                    if match:
+                        return match
+        elif provider == "gemini":
+            code, raw = get_https_json(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                {"x-goog-api-key": api_key},
+                timeout_s=3,
+            )
+            if 200 <= code < 300:
+                models = json.loads(raw).get("models") or []
+                ids = [
+                    str(m.get("name") or "").removeprefix("models/")
+                    for m in models
+                    if isinstance(m, dict)
+                    and "generateContent" in (m.get("supportedGenerationMethods") or [])
+                ]
+                for pref in ("gemini-3.5-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "gemini-3.5-flash"):
+                    match = next(
+                        (m for m in ids if m.startswith(pref) and "image" not in m and "tts" not in m),
+                        "",
+                    )
+                    if match:
+                        return match
+    except Exception:  # noqa: BLE001
+        pass
+    return fallback
+
+
 def detect_providers(preferred_models: Dict[str, str]) -> Dict[str, ProviderHandle]:
     found: Dict[str, ProviderHandle] = {}
 
     # 1. Claude (CLI `claude` or ANTHROPIC_API_KEY)
     claude_model = preferred_models.get("claude", "").strip()
-    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if anthropic_key:
         found["claude"] = ProviderHandle(
             provider="claude",
             display_name="Anthropic Claude",
             transport="api",
-            model=claude_model or os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6"),
+            model=claude_model or os.environ.get("CLAUDE_MODEL", "").strip() or discover_live_api_model("claude", anthropic_key),
             api_key_env="ANTHROPIC_API_KEY",
         )
     else:
@@ -165,12 +278,13 @@ def detect_providers(preferred_models: Dict[str, str]) -> Dict[str, ProviderHand
 
     # 2. ChatGPT / OpenAI (CLI `codex` or OPENAI_API_KEY)
     gpt_model = preferred_models.get("chatgpt", "").strip()
-    if os.environ.get("OPENAI_API_KEY", "").strip():
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if openai_key:
         found["chatgpt"] = ProviderHandle(
             provider="chatgpt",
             display_name="OpenAI ChatGPT",
             transport="api",
-            model=gpt_model or os.environ.get("OPENAI_MODEL", "gpt-5"),
+            model=gpt_model or os.environ.get("OPENAI_MODEL", "").strip() or discover_live_api_model("chatgpt", openai_key),
             api_key_env="OPENAI_API_KEY",
         )
     else:
@@ -190,11 +304,12 @@ def detect_providers(preferred_models: Dict[str, str]) -> Dict[str, ProviderHand
         "GOOGLE_API_KEY" if os.environ.get("GOOGLE_API_KEY", "").strip() else ""
     )
     if gem_env:
+        gem_key = os.environ.get(gem_env, "").strip()
         found["gemini"] = ProviderHandle(
             provider="gemini",
             display_name="Google Gemini",
             transport="api",
-            model=gem_model or os.environ.get("GEMINI_MODEL", "gemini-helium"),
+            model=gem_model or os.environ.get("GEMINI_MODEL", "").strip() or discover_live_api_model("gemini", gem_key),
             api_key_env=gem_env,
         )
     else:
@@ -270,7 +385,7 @@ def post_https_json(url: str, headers: Dict[str, str], payload: dict, timeout_s:
     req_headers.update(headers)
     req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
@@ -477,20 +592,20 @@ def parse_gemini_generate_content(obj: dict) -> Tuple[bool, str, str]:
     if isinstance(prompt_feedback, dict):
         block_reason = str(prompt_feedback.get("blockReason") or "").strip()
 
+    if finish_reason.upper() in ("MAX_TOKENS", "LENGTH", "CONTINUATION"):
+        return (
+            False,
+            "",
+            f"Gemini output was truncated at maxOutputTokens (finishReason={finish_reason})",
+        )
+    if finish_reason.upper() in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"):
+        return False, "", f"Gemini halted generation (finishReason={finish_reason})"
     if full_text:
-        if finish_reason.upper() in ("MAX_TOKENS", "LENGTH"):
-            full_text += "\n\n> [Warning: Gemini output was truncated because maxOutputTokens was reached.]"
         return True, full_text, ""
 
     if block_reason:
         return False, "", f"Gemini blocked the prompt (blockReason={block_reason})"
     if finish_reason:
-        if finish_reason.upper() in ("MAX_TOKENS", "LENGTH"):
-            return (
-                False,
-                "",
-                "Gemini exhausted maxOutputTokens during internal thinking before producing visible output",
-            )
         return False, "", f"Gemini returned no text output (finishReason={finish_reason})"
     return False, "", "Gemini returned an empty response with no text parts"
 
@@ -519,10 +634,14 @@ def invoke_provider(
                 "--output-format",
                 "text",
                 "--no-session-persistence",
+                "--setting-sources",
+                "user",
                 "--disable-slash-commands",
             ]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
+            if valid_dirs:
+                cmd.extend(["--settings", CLAUDE_SANDBOX_SETTINGS_JSON])
             for d in valid_dirs:
                 cmd.extend(["--add-dir", d])
             if valid_dirs:
@@ -530,7 +649,7 @@ def invoke_provider(
                     "--allowedTools",
                     CLAUDE_READONLY_TOOLS,
                     "--disallowedTools",
-                    "Write,Edit,NotebookEdit",
+                    CLAUDE_DISALLOWED_TOOLS,
                 ])
             stdin_bytes = combined.encode("utf-8")
         elif handle.provider == "chatgpt":
@@ -553,7 +672,14 @@ def invoke_provider(
             cmd.append("-")
             stdin_bytes = combined.encode("utf-8")
         else:
-            cmd = [handle.executable, "--output-format", "stream-json", "--disable-slash-commands"]
+            cmd = [
+                handle.executable,
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+            ]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
             for d in valid_dirs:
@@ -609,7 +735,7 @@ def invoke_provider(
         if handle.provider == "claude":
             status, raw = post_https_json(
                 "https://api.anthropic.com/v1/messages",
-                {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                {"x-api-key": api_key, "anthropic-version": "2026-10-21"},
                 {
                     "model": handle.model,
                     "max_tokens": max_tokens,
@@ -621,8 +747,16 @@ def invoke_provider(
             if status >= 400:
                 return False, "", f"Anthropic HTTP {status}: {extract_http_error_detail(raw)}"
             obj = json.loads(raw)
+            stop_reason = str(obj.get("stop_reason") or "").strip().lower()
+            if stop_reason == "refusal":
+                return False, "", "Claude refused the request (stop_reason=refusal)"
+            if stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                return False, "", f"Claude output was truncated at token limit (stop_reason={stop_reason})"
             texts = [b.get("text", "") for b in obj.get("content", []) if b.get("type") == "text"]
-            return True, "\n".join(t for t in texts if t).strip(), ""
+            joined = "\n".join(t for t in texts if t).strip()
+            if not joined:
+                return False, "", "Claude returned an empty response"
+            return True, joined, ""
 
         if handle.provider == "chatgpt":
             status, raw = post_https_json(
@@ -639,15 +773,23 @@ def invoke_provider(
             if status >= 400:
                 return False, "", f"OpenAI HTTP {status}: {extract_http_error_detail(raw)}"
             obj = json.loads(raw)
+            resp_status = str(obj.get("status") or "").strip().lower()
+            if resp_status == "incomplete" or obj.get("incomplete_details"):
+                return False, "", f"OpenAI response was truncated before completion (status={resp_status or 'incomplete'})"
             texts: List[str] = []
             for item in obj.get("output", []):
                 if item.get("type") == "message":
                     for part in item.get("content", []):
+                        if part.get("type") == "refusal":
+                            return False, "", f"OpenAI refused the request: {part.get('refusal') or part.get('text') or ''}"
                         if part.get("type") in ("output_text", "text"):
                             texts.append(part.get("text", ""))
             if not texts and isinstance(obj.get("output_text"), str):
                 texts.append(obj["output_text"])
-            return True, "\n".join(t for t in texts if t).strip(), ""
+            joined = "\n".join(t for t in texts if t).strip()
+            if not joined:
+                return False, "", "OpenAI returned no text content"
+            return True, joined, ""
 
         # Google Gemini generateContent endpoint
         model_id = handle.model.strip().removeprefix("models/")
@@ -672,13 +814,60 @@ def invoke_provider(
         return False, "", f"API request failed ({handle.provider}): {exc}"
 
 
+def _extract_structured_verdict_json(text: str) -> Optional[dict]:
+    if not text or not text.strip():
+        return None
+    trimmed = text.strip()
+    if trimmed.startswith("{") and trimmed.endswith("}"):
+        try:
+            obj = json.loads(trimmed)
+            if isinstance(obj, dict) and "verdict" in obj:
+                return obj
+        except Exception:  # noqa: BLE001
+            pass
+    last_valid: Optional[dict] = None
+    for m in JSON_VERDICT_BLOCK_RE.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict) and "verdict" in obj:
+                last_valid = obj
+        except Exception:  # noqa: BLE001
+            pass
+    return last_valid
+
+
+def _strip_fences_and_blockquotes(text: str) -> str:
+    without_fences = ANY_FENCE_RE.sub("\n", text or "")
+    return "\n".join(
+        line for line in without_fences.splitlines() if not line.lstrip().startswith(">")
+    )
+
+
 def parse_verdict(text: str) -> str:
-    matches = VERDICT_RE.findall(text or "")
+    structured = _extract_structured_verdict_json(text or "")
+    if structured and isinstance(structured.get("verdict"), str):
+        v = structured["verdict"].strip().upper()
+        if v in ("APPROVE", "REVISE"):
+            return v
+    sanitized = _strip_fences_and_blockquotes(text or "")
+    matches = VERDICT_RE.findall(sanitized)
     return matches[-1].upper() if matches else ""
 
 
 def has_unresolved_defects(text: str) -> bool:
-    return bool(UNRESOLVED_DEFECT_RE.search(text or ""))
+    unquoted = _strip_fences_and_blockquotes(text or "")
+    if TABLE_DISPUTED_RE.search(unquoted):
+        return True
+    structured = _extract_structured_verdict_json(text or "")
+    if structured and isinstance(structured.get("findings"), list):
+        for item in structured["findings"]:
+            if isinstance(item, dict):
+                sev = str(item.get("severity") or "").strip().upper()
+                if sev in ("CRITICAL", "MAJOR", "DISPUTED"):
+                    return True
+        return False
+    without_negations = NEGATED_DEFECT_RE.sub(" ", unquoted)
+    return bool(UNRESOLVED_DEFECT_RE.search(without_negations))
 
 
 def run_stage(
@@ -975,8 +1164,13 @@ def execute_workflow(
             stages.extend(round_revs)
 
             needs_revision = False
+            failed_revs = 0
+            missing_verdict_revs = 0
+            independent_approvals = 0
+            self_approvals = 0
             for r in round_revs:
                 if not r.success:
+                    failed_revs += 1
                     continue
                 if r.verdict == "REVISE":
                     needs_revision = True
@@ -986,9 +1180,27 @@ def execute_workflow(
                         file=sys.stderr,
                     )
                     needs_revision = True
+                elif r.verdict == "APPROVE":
+                    if r.provider != coder.provider:
+                        independent_approvals += 1
+                    else:
+                        self_approvals += 1
+                else:
+                    missing_verdict_revs += 1
 
             if not needs_revision:
-                return f"# Consensus Reached in Round {rnd}\n\n{current_code}", stages
+                if failed_revs == 0 and missing_verdict_revs == 0 and independent_approvals == len(round_revs) and round_revs:
+                    return f"# Consensus Reached in Round {rnd}\n\n{current_code}", stages
+                if failed_revs == 0 and missing_verdict_revs == 0 and self_approvals == len(round_revs) and round_revs:
+                    return (
+                        f"# Not Independently Reviewed (Single-Model Self-Review in Round {rnd})\n\n{current_code}",
+                        stages,
+                    )
+                return (
+                    f"# Not Fully Reviewed (Round {rnd}: {independent_approvals}/{len(round_revs)} independent approvals, "
+                    f"{failed_revs} failed, {missing_verdict_revs} without explicit verdict)\n\n{current_code}",
+                    stages,
+                )
 
             rev_bundle = [
                 f"{base_prompt}\n\n## Previous Implementation (Round {rnd})\n{current_code}\n\n## Independent Peer Reviews"
@@ -996,7 +1208,7 @@ def execute_workflow(
             for idx, r in enumerate(round_revs):
                 if r.success:
                     alias = peer_label(r.provider, f"Peer Reviewer {idx + 1}", preset, providers)
-                    rev_bundle.append(f"### {r.stage_name} [{alias} - {r.verdict or 'REVIEW'}]\n{r.content}")
+                    rev_bundle.append(f"### {r.stage_name} [{alias} - {r.verdict or 'NO EXPLICIT VERDICT'}]\n{r.content}")
 
             refined = run_stage(
                 f"loop-r{rnd + 1}-refine",
@@ -1014,7 +1226,10 @@ def execute_workflow(
             stages.append(refined)
             if refined.success:
                 current_code = refined.content
-        return current_code, stages
+        return (
+            f"# Not Fully Reviewed (Max Review Rounds Reached — Round {max_rounds + 1} Final Revision Unverified)\n\n{current_code}",
+            stages,
+        )
 
     if mode == "council":
         active = list(providers.values())

@@ -121,6 +121,38 @@ public final class CodeApplyService {
 
         List<String> errors = new ArrayList<>();
         List<VirtualFile> filesToOpen = new ArrayList<>();
+        String baseLocalPath = baseDir.getPath();
+        String userHome = System.getProperty("user.home", "");
+
+        // Ask separately on EDT before starting WriteCommandAction if any proposed path targets protected config folders
+        List<String> confirmableProtected = new ArrayList<>();
+        for (ProposedFileChange change : changes) {
+            if (!change.hasExplicitPath()) continue;
+            String safePath = CodeChangeExtractor.sanitizePath(change.filePath());
+            if (safePath == null) continue;
+            String lower = safePath.toLowerCase(java.util.Locale.ROOT);
+            if (!lower.equals(".git") && !lower.startsWith(".git/")
+                    && !isSecretOrKeyPath(safePath)
+                    && io.github.obelisk121.trimodel.orchestration.WorkspaceTestVerifier.isProtectedRepoExecutionPath(safePath)) {
+                confirmableProtected.add(safePath);
+            }
+        }
+        final boolean approvedProtectedConfigEdits;
+        if (!confirmableProtected.isEmpty()) {
+            int answer = com.intellij.openapi.ui.Messages.showYesNoDialog(
+                    project,
+                    "The proposed changes modify protected project configuration or workflow file(s) that can execute code:\n\n  • "
+                            + String.join("\n  • ", confirmableProtected)
+                            + "\n\nAllow writing to these protected path(s)?",
+                    "Confirm Protected Project Configuration Edit",
+                    "Allow Protected Edits",
+                    "Skip Protected Files",
+                    com.intellij.openapi.ui.Messages.getWarningIcon()
+            );
+            approvedProtectedConfigEdits = (answer == com.intellij.openapi.ui.Messages.YES);
+        } else {
+            approvedProtectedConfigEdits = false;
+        }
 
         WriteCommandAction.runWriteCommandAction(project, "Apply Tri-Model AI Changes", null, () -> {
             for (ProposedFileChange change : changes) {
@@ -149,8 +181,26 @@ public final class CodeApplyService {
                         errors.add("Rejected unsafe file path: " + change.filePath());
                         continue;
                     }
+                    String lowerSafe = safePath.toLowerCase(java.util.Locale.ROOT);
+                    if (lowerSafe.equals(".git") || lowerSafe.startsWith(".git/") || isSecretOrKeyPath(safePath)) {
+                        errors.add("Blocked write to protected Git or secret file: " + safePath);
+                        continue;
+                    }
+                    if (!approvedProtectedConfigEdits
+                            && io.github.obelisk121.trimodel.orchestration.WorkspaceTestVerifier.isProtectedRepoExecutionPath(safePath)) {
+                        errors.add("Skipped protected configuration path: " + safePath);
+                        continue;
+                    }
+                    if (baseDir.isInLocalFileSystem() && hasSymlinkOrRestrictedTarget(baseLocalPath, safePath, userHome)) {
+                        errors.add("Blocked symlink or restricted filesystem target: " + safePath);
+                        continue;
+                    }
 
                     VirtualFile target = findOrCreateFile(baseDir, safePath);
+                    if (target.is(com.intellij.openapi.vfs.VFileProperty.SYMLINK)) {
+                        errors.add("Refusing to overwrite symbolic link: " + safePath);
+                        continue;
+                    }
                     Document doc = FileDocumentManager.getInstance().getDocument(target);
                     if (doc != null) {
                         doc.setText(normalizedCode);
@@ -252,6 +302,42 @@ public final class CodeApplyService {
             default -> "py";
         };
         return FileTypeManager.getInstance().getFileTypeByExtension(ext);
+    }
+
+    private static boolean isSecretOrKeyPath(String relativePath) {
+        if (relativePath == null || relativePath.isBlank()) return true;
+        String lower = relativePath.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String fileName = lower.contains("/") ? lower.substring(lower.lastIndexOf('/') + 1) : lower;
+        return fileName.equals(".env")
+                || (fileName.startsWith(".env.") && !fileName.equals(".env.example")
+                && !fileName.equals(".env.sample") && !fileName.equals(".env.template"))
+                || fileName.endsWith(".pem")
+                || fileName.endsWith(".key")
+                || fileName.endsWith(".p12")
+                || fileName.endsWith(".pfx")
+                || fileName.equals("id_rsa")
+                || fileName.equals("id_ed25519");
+    }
+
+    private static boolean hasSymlinkOrRestrictedTarget(String baseLocalPath, String safeRelativePath, String userHome) {
+        try {
+            java.nio.file.Path root = java.nio.file.Path.of(baseLocalPath).toRealPath();
+            java.nio.file.Path cursor = root;
+            for (String part : safeRelativePath.split("/")) {
+                if (part.isEmpty()) continue;
+                cursor = cursor.resolve(part);
+                if (java.nio.file.Files.isSymbolicLink(cursor)) {
+                    return true;
+                }
+            }
+            java.nio.file.Path normalized = cursor.normalize();
+            if (!normalized.startsWith(root)) {
+                return true;
+            }
+            return WorkspacePathService.isRestrictedSystemOrSecretPath(normalized, userHome);
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     public static void notify(Project project, String message, NotificationType type) {

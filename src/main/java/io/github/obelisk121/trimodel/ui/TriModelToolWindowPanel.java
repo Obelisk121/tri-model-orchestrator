@@ -947,7 +947,14 @@ public final class TriModelToolWindowPanel extends JPanel implements Disposable 
 
         double secs = result.totalLatencyMs() / 1000.0;
         long totalTokens = result.totalInputTokens() + result.totalOutputTokens();
-        metricsLabel.setText(String.format("%.1fs | %d tok | %d stage(s)", secs, totalTokens, result.stages().size()));
+        String cacheNote = result.totalCachedInputTokens() > 0
+                ? " (" + result.totalCachedInputTokens() + " cached)"
+                : "";
+        String costNote = result.estimatedCostUsd() > 0.0
+                ? " | " + result.formattedCostSummary()
+                : "";
+        metricsLabel.setText(String.format(java.util.Locale.US, "%.1fs | %d tok%s%s | %d stage(s)",
+                secs, totalTokens, cacheNote, costNote, result.stages().size()));
         statusLabel.setText(result.cancelled()
                 ? "Cancelled by user."
                 : "Completed " + result.mode().getDisplayName() + " (" + result.proposedChanges().size() + " code change(s) ready).");
