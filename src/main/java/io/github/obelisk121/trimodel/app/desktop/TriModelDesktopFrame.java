@@ -48,6 +48,7 @@ import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
+import javax.swing.JTextField;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
@@ -58,8 +59,10 @@ import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -83,6 +86,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -94,6 +98,7 @@ import java.util.function.Supplier;
 public final class TriModelDesktopFrame extends JFrame {
 
     private static final int MAX_CONVERSATION_TURNS = 16;
+    public static final int CODER_LIVE_TAB_INDEX = 6;
 
     private final StudioConfigStore configStore;
     private final StudioWorkspaceService workspaceService;
@@ -129,15 +134,21 @@ public final class TriModelDesktopFrame extends JFrame {
     // Left Composer
     private final JTextArea promptArea = new JTextArea(8, 34);
     private final JCheckBox authorizeWorkspaceCheck = new JCheckBox("Authorize Workspace Folder", true);
+    private final JCheckBox pauseBeforeCoderCheck = new JCheckBox("Pause for Approval Before Coder (Pipeline)", false);
     private final JPanel attachmentChipsPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 4));
     private final JLabel sessionTurnsLabel = new JLabel("Session: 0 turns");
     private JButton runBtn;
     private JButton stopBtn;
 
-    // Right Output & Diff Inspector
+    // Right Output, Approval Gate & Live Coder Visualizer
     private final JProgressBar runProgressBar = new JProgressBar();
     private final JLabel statusLabel = new JLabel("Ready — click Claude, ChatGPT, or Gemini above to sign in or add an API key.");
     private final JLabel telemetryLabel = new JLabel("");
+    private JButton approveOutputHeaderBtn;
+    private JPanel midRunApprovalBanner;
+    private JLabel midRunApprovalLabel;
+    private JTextField midRunApprovalNotesField;
+    private final CoderExecutionVisualizerPanel coderVisualizerPanel;
     private JTabbedPane outputTabs;
     private JEditorPane finalOutputPane;
     private JEditorPane timelinePane;
@@ -166,10 +177,14 @@ public final class TriModelDesktopFrame extends JFrame {
     private final List<StageResult> liveStages = new ArrayList<>();
     private final List<String> liveNotes = new ArrayList<>();
     private String lastFinalMarkdown = "";
+    private String lastUserPromptText = "";
     private final Map<ModelProviderType, String> lastProviderMarkdown = new EnumMap<>(ModelProviderType.class);
+    private final List<ProposedFileChange> stagedVisualizerChanges = new ArrayList<>();
 
     private volatile boolean isRunning = false;
     private volatile AtomicBoolean cancelFlag = new AtomicBoolean(false);
+    private volatile CompletableFuture<OrchestrationEngine.ApprovalDecision> pendingGateFuture = null;
+    private volatile boolean midPipelineApprovedInThisRun = false;
     private volatile long runStartMillis = 0L;
     private volatile String activeBannerBase = "";
     private final Timer elapsedTimer;
@@ -211,6 +226,22 @@ public final class TriModelDesktopFrame extends JFrame {
         this.customClientSupplier = customClientSupplier;
         this.previousLocalWorkspaceRoot = configStore.getWorkspaceRoot();
 
+        this.coderVisualizerPanel = new CoderExecutionVisualizerPanel(
+                this.theme,
+                configStore.isAutoApplyApprovedCoderChanges()
+        );
+        this.coderVisualizerPanel.setCallbacks(
+                this::handleApprovalAndRunCoder,
+                this::declinePendingApprovalGate,
+                this::writeStagedVisualizerChanges,
+                this::undoLastApply,
+                auto -> {
+                    configStore.setAutoApplyApprovedCoderChanges(auto);
+                    configStore.saveToDisk();
+                },
+                () -> workspaceService.getUndoDepth() > 0
+        );
+
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         addWindowListener(new WindowAdapter() {
             @Override
@@ -222,7 +253,7 @@ public final class TriModelDesktopFrame extends JFrame {
         this.theme.applyToUIManager();
 
         this.elapsedTimer = new Timer(1000, e -> {
-            if (isRunning && !activeBannerBase.isBlank()) {
+            if (isRunning && !activeBannerBase.isBlank() && pendingGateFuture == null) {
                 long secs = Math.max(1L, (System.currentTimeMillis() - runStartMillis) / 1000L);
                 statusLabel.setText(activeBannerBase + " (" + secs + "s elapsed)");
             }
@@ -238,12 +269,20 @@ public final class TriModelDesktopFrame extends JFrame {
         setLocationRelativeTo(null);
     }
 
+    @Override
+    public void dispose() {
+        elapsedTimer.stop();
+        coderVisualizerPanel.disposeTimers();
+        super.dispose();
+    }
+
     private void rebuildUiForCurrentTheme() {
         String savedPrompt = promptArea.getText();
         int prevTab = outputTabs != null ? outputTabs.getSelectedIndex() : 0;
         int prevChangeIdx = changeList.getSelectedIndex();
 
         theme.applyToUIManager();
+        coderVisualizerPanel.setTheme(theme);
         rootContent.removeAll();
         rootContent.setBackground(theme.bgApp);
 
@@ -273,8 +312,8 @@ public final class TriModelDesktopFrame extends JFrame {
         renderAttachmentChips();
         rerenderAllMarkdownPanes();
 
-        outputTabs.setTitleAt(1, "  Stage Timeline (" + liveStages.size() + ")  ");
-        outputTabs.setTitleAt(5, "  Code Changes & Diff (" + changeListModel.size() + ")  ");
+        outputTabs.setTitleAt(1, " Timeline (" + liveStages.size() + ") ");
+        outputTabs.setTitleAt(5, " Code Changes (" + changeListModel.size() + ") ");
         if (prevChangeIdx >= 0 && prevChangeIdx < changeListModel.size()) {
             changeList.setSelectedIndex(prevChangeIdx);
         } else if (!changeListModel.isEmpty()) {
@@ -347,11 +386,16 @@ public final class TriModelDesktopFrame extends JFrame {
         }
 
         JMenu changesMenu = new JMenu("Changes");
+        JMenuItem approveCoderItem = new JMenuItem("Approve Output & Let Coder Make Changes");
+        approveCoderItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_G, shortcutMask | InputEvent.SHIFT_DOWN_MASK));
+        approveCoderItem.addActionListener(e -> handleApprovalAndRunCoder(coderVisualizerPanel.getDirectiveNotes()));
         JMenuItem applyAllItem = new JMenuItem("Apply All Extracted File Changes");
         applyAllItem.addActionListener(e -> applyAllProposedChanges());
         JMenuItem undoItem = new JMenuItem("Undo Last Apply");
         undoItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_Z, shortcutMask | InputEvent.SHIFT_DOWN_MASK));
         undoItem.addActionListener(e -> undoLastApply());
+        changesMenu.add(approveCoderItem);
+        changesMenu.addSeparator();
         changesMenu.add(applyAllItem);
         changesMenu.add(undoItem);
 
@@ -633,8 +677,10 @@ public final class TriModelDesktopFrame extends JFrame {
         JPanel ctxStack = new JPanel(new BorderLayout(0, 6));
         ctxStack.setOpaque(false);
 
-        JPanel ctxControls = new JPanel(new BorderLayout(6, 0));
+        JPanel ctxControls = new JPanel(new BorderLayout(6, 2));
         ctxControls.setOpaque(false);
+        JPanel checkStack = new JPanel(new java.awt.GridLayout(2, 1, 0, 1));
+        checkStack.setOpaque(false);
         authorizeWorkspaceCheck.setOpaque(false);
         authorizeWorkspaceCheck.setFont(theme.fontSmall);
         authorizeWorkspaceCheck.setForeground(theme.textSecondary);
@@ -642,7 +688,17 @@ public final class TriModelDesktopFrame extends JFrame {
             configStore.setAuthorizeWorkspaceByDefault(authorizeWorkspaceCheck.isSelected());
             configStore.saveToDisk();
         });
-        ctxControls.add(authorizeWorkspaceCheck, BorderLayout.WEST);
+        pauseBeforeCoderCheck.setOpaque(false);
+        pauseBeforeCoderCheck.setFont(theme.fontSmall);
+        pauseBeforeCoderCheck.setForeground(theme.textSecondary);
+        pauseBeforeCoderCheck.setToolTipText("In Role Pipeline mode, pause after Stage 1 (Architecture & Plan) so you can approve before Coder modifies code");
+        pauseBeforeCoderCheck.addActionListener(e -> {
+            configStore.setPauseForApprovalBeforeCoder(pauseBeforeCoderCheck.isSelected());
+            configStore.saveToDisk();
+        });
+        checkStack.add(authorizeWorkspaceCheck);
+        checkStack.add(pauseBeforeCoderCheck);
+        ctxControls.add(checkStack, BorderLayout.WEST);
 
         JPanel attachBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
         attachBtns.setOpaque(false);
@@ -718,38 +774,108 @@ public final class TriModelDesktopFrame extends JFrame {
         statusLeft.add(statusLabel, BorderLayout.CENTER);
         banner.add(statusLeft, BorderLayout.CENTER);
 
-        JPanel statusRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        JPanel statusRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         statusRight.setOpaque(false);
         telemetryLabel.setFont(theme.fontMonoSmall);
         telemetryLabel.setForeground(theme.textMuted);
+
+        approveOutputHeaderBtn = new JButton("✓ Approve → Coder");
+        styleGreenApproveHeaderButton(approveOutputHeaderBtn);
+        approveOutputHeaderBtn.setToolTipText("Approve current output and let Coder implement & visualize file changes (Cmd/Ctrl+Shift+G)");
+        approveOutputHeaderBtn.setEnabled(!lastFinalMarkdown.isBlank() || pendingGateFuture != null);
+        approveOutputHeaderBtn.addActionListener(e -> handleApprovalAndRunCoder(coderVisualizerPanel.getDirectiveNotes()));
+
         JButton copyMdBtn = theme.styleCompactButton(new JButton("Copy Markdown"));
         copyMdBtn.addActionListener(e -> copyActiveMarkdownToClipboard());
         statusRight.add(telemetryLabel);
+        statusRight.add(approveOutputHeaderBtn);
         statusRight.add(copyMdBtn);
         banner.add(statusRight, BorderLayout.EAST);
-        pane.add(banner, BorderLayout.NORTH);
 
-        // Output Tabs
+        // Mid-pipeline interactive approval gate strip (shown automatically when paused after Stage 1)
+        midRunApprovalBanner = new JPanel(new BorderLayout(8, 0));
+        midRunApprovalBanner.setBackground(theme.dark ? new Color(0x1E2A22) : new Color(0xECFDF5));
+        midRunApprovalBanner.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, theme.statusOk),
+                BorderFactory.createEmptyBorder(7, 14, 7, 14)
+        ));
+        midRunApprovalBanner.setVisible(pendingGateFuture != null);
+
+        midRunApprovalLabel = new JLabel("◆ Review Plan below — approve to let Coder modify code:");
+        midRunApprovalLabel.setFont(theme.fontSmall.deriveFont(Font.BOLD));
+        midRunApprovalLabel.setForeground(theme.statusOk);
+
+        midRunApprovalNotesField = new JTextField();
+        midRunApprovalNotesField.setFont(theme.fontSmall);
+        midRunApprovalNotesField.setBackground(theme.bgInput);
+        midRunApprovalNotesField.setForeground(theme.textPrimary);
+        midRunApprovalNotesField.setCaretColor(theme.textPrimary);
+        midRunApprovalNotesField.setBorder(theme.inputBorder());
+        midRunApprovalNotesField.setToolTipText("Optional instructions for Coder (e.g. 'Also add unit tests')");
+
+        JPanel gateActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        gateActions.setOpaque(false);
+        JButton gateApproveBtn = new JButton("✓ Approve & Run Coder");
+        styleGreenApproveHeaderButton(gateApproveBtn);
+        gateApproveBtn.addActionListener(e -> {
+            String note = midRunApprovalNotesField.getText() == null ? "" : midRunApprovalNotesField.getText().trim();
+            if (!note.isEmpty()) {
+                coderVisualizerPanel.setDirectiveNotes(note);
+            }
+            handleApprovalAndRunCoder(coderVisualizerPanel.getDirectiveNotes());
+        });
+        JButton gateDeclineBtn = theme.styleDangerButton(new JButton("✕ Decline"));
+        gateDeclineBtn.setFont(theme.fontSmall.deriveFont(Font.BOLD));
+        gateDeclineBtn.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
+        gateDeclineBtn.addActionListener(e -> declinePendingApprovalGate());
+        gateActions.add(gateDeclineBtn);
+        gateActions.add(gateApproveBtn);
+
+        midRunApprovalBanner.add(midRunApprovalLabel, BorderLayout.WEST);
+        midRunApprovalBanner.add(midRunApprovalNotesField, BorderLayout.CENTER);
+        midRunApprovalBanner.add(gateActions, BorderLayout.EAST);
+
+        JPanel northBanners = new JPanel(new BorderLayout());
+        northBanners.setOpaque(false);
+        northBanners.add(banner, BorderLayout.NORTH);
+        northBanners.add(midRunApprovalBanner, BorderLayout.SOUTH);
+        pane.add(northBanners, BorderLayout.NORTH);
+
+        // Output Tabs (indices 0..5 preserved; index 6 = Coder Live Visualizer)
         outputTabs = new JTabbedPane();
-        outputTabs.setFont(theme.fontSansBold);
+        outputTabs.setFont(theme.fontSmall.deriveFont(Font.BOLD));
         outputTabs.setBackground(theme.bgElevated);
         outputTabs.setForeground(theme.textPrimary);
 
         finalOutputPane = createMarkdownHtmlPane();
         timelinePane = createMarkdownHtmlPane();
-        outputTabs.addTab("  Final Synthesis  ", wrapHtmlScroll(finalOutputPane));
-        outputTabs.addTab("  Stage Timeline (0)  ", wrapHtmlScroll(timelinePane));
+        outputTabs.addTab(" Final Synthesis ", wrapHtmlScroll(finalOutputPane));
+        outputTabs.addTab(" Timeline (0) ", wrapHtmlScroll(timelinePane));
 
         providerOutputPanes.clear();
         for (ModelProviderType type : ModelProviderType.values()) {
             JEditorPane pPane = createMarkdownHtmlPane();
             providerOutputPanes.put(type, pPane);
-            outputTabs.addTab("  " + type.getShortName() + "  ", wrapHtmlScroll(pPane));
+            outputTabs.addTab(" " + type.getShortName() + " ", wrapHtmlScroll(pPane));
         }
 
-        outputTabs.addTab("  Code Changes & Diff (0)  ", buildChangesAndDiffTab());
+        outputTabs.addTab(" Code Changes (0) ", buildChangesAndDiffTab());
+        outputTabs.addTab(" Coder Live ", coderVisualizerPanel);
         pane.add(outputTabs, BorderLayout.CENTER);
         return pane;
+    }
+
+    private void styleGreenApproveHeaderButton(JButton btn) {
+        btn.setFont(theme.fontSmall.deriveFont(Font.BOLD));
+        btn.setBackground(theme.dark ? new Color(0x16A34A) : new Color(0x0D9458));
+        btn.setForeground(Color.WHITE);
+        btn.setFocusPainted(false);
+        btn.setOpaque(true);
+        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        btn.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(theme.dark ? new Color(0x22C55E) : new Color(0x0A7B48), 1),
+                BorderFactory.createEmptyBorder(4, 10, 4, 10)
+        ));
     }
 
     private JComponent buildChangesAndDiffTab() {
@@ -891,6 +1017,8 @@ public final class TriModelDesktopFrame extends JFrame {
             reviewerCombo.setSelectedItem(roles.getReviewer());
             chairCombo.setSelectedItem(roles.getSynthesizer());
             authorizeWorkspaceCheck.setSelected(configStore.isAuthorizeWorkspaceByDefault());
+            pauseBeforeCoderCheck.setSelected(configStore.isPauseForApprovalBeforeCoder());
+            coderVisualizerPanel.setAutoApplySelected(configStore.isAutoApplyApprovedCoderChanges());
             updateRoleVisibilityForMode(configStore.getDefaultMode());
         } finally {
             updatingControls = false;
@@ -1190,30 +1318,12 @@ public final class TriModelDesktopFrame extends JFrame {
     }
 
     /* ------------------------------------------------------------------------
-       Live Orchestration Execution
+       Live Orchestration Execution & Developer-Approved Coder Visualization
        ------------------------------------------------------------------------ */
-    public void startOrchestrationRun() {
-        if (isRunning) return;
-        String prompt = promptArea.getText() == null ? "" : promptArea.getText().trim();
-        if (prompt.isEmpty()) {
-            statusLabel.setForeground(theme.statusWarn);
-            statusLabel.setText("Enter a prompt or coding task on the left before running orchestration.");
-            promptArea.requestFocusInWindow();
-            return;
-        }
-
-        Map<ModelProviderType, ModelClient> clients = customClientSupplier != null
-                ? new LinkedHashMap<>(customClientSupplier.get())
-                : ModelClientFactory.createConfiguredClients(configStore);
-        if (clients.isEmpty()) {
-            statusLabel.setForeground(theme.statusWarn);
-            statusLabel.setText("No AI models connected yet — configuring providers...");
-            openProviderDialog(ModelProviderType.GEMINI);
-            return;
-        }
-
-        // Prepare context attachments & workspace snapshot
-        String wsRoot = configStore.getWorkspaceRoot();
+    private OrchestrationEngine.RunOptions buildCurrentRunOptions(
+            Map<ModelProviderType, ModelClient> clients,
+            String wsRoot
+    ) {
         boolean authWs = authorizeWorkspaceCheck.isSelected()
                 && !wsRoot.isBlank()
                 && workspaceService.validateWorkspaceRoot(wsRoot) == null;
@@ -1263,7 +1373,7 @@ public final class TriModelDesktopFrame extends JFrame {
             historySnap = new ArrayList<>(conversationHistory);
         }
 
-        OrchestrationEngine.RunOptions options = new OrchestrationEngine.RunOptions(
+        return new OrchestrationEngine.RunOptions(
                 mode,
                 roles,
                 attachments,
@@ -1278,16 +1388,48 @@ public final class TriModelDesktopFrame extends JFrame {
                 authDirs,
                 workspaceTreeMd
         );
+    }
+
+    public void startOrchestrationRun() {
+        if (isRunning) return;
+        String prompt = promptArea.getText() == null ? "" : promptArea.getText().trim();
+        if (prompt.isEmpty()) {
+            statusLabel.setForeground(theme.statusWarn);
+            statusLabel.setText("Enter a prompt or coding task on the left before running orchestration.");
+            promptArea.requestFocusInWindow();
+            return;
+        }
+
+        Map<ModelProviderType, ModelClient> clients = customClientSupplier != null
+                ? new LinkedHashMap<>(customClientSupplier.get())
+                : ModelClientFactory.createConfiguredClients(configStore);
+        if (clients.isEmpty()) {
+            statusLabel.setForeground(theme.statusWarn);
+            statusLabel.setText("No AI models connected yet — configuring providers...");
+            openProviderDialog(ModelProviderType.GEMINI);
+            return;
+        }
+
+        String wsRoot = configStore.getWorkspaceRoot();
+        OrchestrationEngine.RunOptions options = buildCurrentRunOptions(clients, wsRoot);
+        OrchestrationMode mode = options.mode();
+        RoleAssignment roles = options.roles();
 
         // Reset live views
+        lastUserPromptText = prompt;
         liveStages.clear();
         liveNotes.clear();
         lastFinalMarkdown = "";
         lastProviderMarkdown.clear();
         changeListModel.clear();
+        stagedVisualizerChanges.clear();
         refreshChangesInspector();
 
         isRunning = true;
+        midPipelineApprovedInThisRun = false;
+        pendingGateFuture = null;
+        midRunApprovalBanner.setVisible(false);
+        approveOutputHeaderBtn.setEnabled(false);
         cancelFlag = new AtomicBoolean(false);
         runStartMillis = System.currentTimeMillis();
         activeBannerBase = "Running " + mode.getDisplayName();
@@ -1304,6 +1446,40 @@ public final class TriModelDesktopFrame extends JFrame {
 
         final AtomicBoolean thisRunCancel = cancelFlag;
         final String runWsRoot = wsRoot;
+        final boolean gateBeforeCoder = pauseBeforeCoderCheck.isSelected() && mode == OrchestrationMode.PIPELINE;
+
+        OrchestrationEngine.ApprovalGate approvalGate = !gateBeforeCoder ? null : (gateTitle, planStage, planMd) -> {
+            CompletableFuture<OrchestrationEngine.ApprovalDecision> gateFuture = new CompletableFuture<>();
+            pendingGateFuture = gateFuture;
+            String archName = planStage.provider() != null ? planStage.provider().getShortName() : "Architect";
+            String coderName = roles.getCoder() != null ? roles.getCoder().getShortName() : "Coder";
+
+            SwingUtilities.invokeLater(() -> {
+                lastFinalMarkdown = planMd;
+                finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(planMd, theme));
+                finalOutputPane.setCaretPosition(0);
+                outputTabs.setSelectedIndex(0); // Show blueprint immediately for review
+
+                midRunApprovalLabel.setText("◆ " + archName + " Blueprint ready — approve to let " + coderName + " modify code:");
+                midRunApprovalNotesField.setText(coderVisualizerPanel.getDirectiveNotes());
+                midRunApprovalBanner.setVisible(true);
+                approveOutputHeaderBtn.setEnabled(true);
+                runProgressBar.setVisible(false);
+                statusLabel.setForeground(theme.statusWarn);
+                statusLabel.setText("Paused for your approval — review Blueprint below and click '✓ Approve & Run Coder'.");
+
+                coderVisualizerPanel.enterMidPipelineApprovalGate(archName, coderName);
+            });
+
+            try {
+                return gateFuture.get();
+            } catch (Exception e) {
+                return OrchestrationEngine.ApprovalDecision.reject();
+            } finally {
+                pendingGateFuture = null;
+            }
+        };
+
         Thread worker = new Thread(() -> {
             OrchestrationEngine engine = new OrchestrationEngine(clients);
             OrchestrationResult result = engine.execute(prompt, options, new OrchestrationListener() {
@@ -1312,10 +1488,14 @@ public final class TriModelDesktopFrame extends JFrame {
                     SwingUtilities.invokeLater(() -> {
                         activeBannerBase = stageName + " — " + provider.getShortName()
                                 + (modelId == null || modelId.isBlank() ? "" : " (" + modelId + ")");
+                        statusLabel.setForeground(theme.textSecondary);
                         statusLabel.setText(activeBannerBase);
                         upsertLiveStage(new StageResult(
                                 stageId, stageName, "", provider, modelId, StageResult.Status.RUNNING, null, ""
                         ));
+                        if (midPipelineApprovedInThisRun) {
+                            coderVisualizerPanel.appendCoderStageNote("Started " + stageName + " (" + provider.getShortName() + ")");
+                        }
                     });
                 }
 
@@ -1324,6 +1504,10 @@ public final class TriModelDesktopFrame extends JFrame {
                     SwingUtilities.invokeLater(() -> {
                         upsertLiveStage(stageResult);
                         updateLiveProviderPane(stageResult.provider());
+                        if (midPipelineApprovedInThisRun) {
+                            coderVisualizerPanel.appendCoderStageNote("Completed " + stageResult.stageName()
+                                    + " (" + stageResult.provider().getShortName() + ")");
+                        }
                     });
                 }
 
@@ -1334,17 +1518,14 @@ public final class TriModelDesktopFrame extends JFrame {
                         activeBannerBase = message;
                         statusLabel.setText(message);
                         renderLiveTimelineHtml();
+                        if (midPipelineApprovedInThisRun) {
+                            coderVisualizerPanel.appendCoderStageNote(message);
+                        }
                     });
                 }
-            }, thisRunCancel::get);
+            }, thisRunCancel::get, approvalGate);
 
-            List<ProposedChangeEntry> computedChanges = new ArrayList<>();
-            for (ProposedFileChange ch : result.proposedChanges()) {
-                StudioWorkspaceService.FileDiffResult diff = (ch.hasExplicitPath() && !ch.filePath().isBlank())
-                        ? workspaceService.computeDiff(runWsRoot, ch.filePath(), ch.code())
-                        : null;
-                computedChanges.add(new ProposedChangeEntry(ch, diff));
-            }
+            List<ProposedChangeEntry> computedChanges = computeChangeEntries(runWsRoot, result.proposedChanges());
 
             if (!result.cancelled() && !result.finalOutput().isBlank()) {
                 synchronized (conversationHistory) {
@@ -1359,10 +1540,183 @@ public final class TriModelDesktopFrame extends JFrame {
                 }
             }
 
-            SwingUtilities.invokeLater(() -> finishOrchestrationOnEdt(result, computedChanges));
+            String coderName = roles.getCoder() != null ? roles.getCoder().getShortName() : "Coder";
+            SwingUtilities.invokeLater(() -> finishOrchestrationOnEdt(result, computedChanges, runWsRoot, coderName, false));
         }, "TriModelDesktop-Orchestrator");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    public void handleApprovalAndRunCoder(String developerNotes) {
+        String cleanNotes = developerNotes == null ? "" : developerNotes.trim();
+        CompletableFuture<OrchestrationEngine.ApprovalDecision> gate = pendingGateFuture;
+        if (gate != null) {
+            pendingGateFuture = null;
+            midPipelineApprovedInThisRun = true;
+            midRunApprovalBanner.setVisible(false);
+            approveOutputHeaderBtn.setEnabled(false);
+            runProgressBar.setVisible(true);
+            runStartMillis = System.currentTimeMillis();
+
+            ModelProviderType coderType = (ModelProviderType) coderCombo.getSelectedItem();
+            String coderName = coderType != null ? coderType.getShortName() : "Coder";
+            coderVisualizerPanel.markApprovedAndCoderStarted(coderName, currentWorkspaceTargetLabel(), cleanNotes);
+            outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
+            gate.complete(OrchestrationEngine.ApprovalDecision.approve(cleanNotes));
+            return;
+        }
+
+        if (isRunning) {
+            return;
+        }
+        String approvedMd = getActiveApprovableMarkdown();
+        if (approvedMd.isBlank()) {
+            statusLabel.setForeground(theme.statusWarn);
+            statusLabel.setText("Run a prompt, audit, or plan first so there is output to approve for Coder.");
+            return;
+        }
+        startApprovedCoderPass(approvedMd, cleanNotes);
+    }
+
+    public void declinePendingApprovalGate() {
+        CompletableFuture<OrchestrationEngine.ApprovalDecision> gate = pendingGateFuture;
+        if (gate != null) {
+            pendingGateFuture = null;
+            midRunApprovalBanner.setVisible(false);
+            coderVisualizerPanel.markGateDeclined();
+            gate.complete(OrchestrationEngine.ApprovalDecision.reject());
+        }
+    }
+
+    private void startApprovedCoderPass(String approvedMarkdown, String developerNotes) {
+        Map<ModelProviderType, ModelClient> clients = customClientSupplier != null
+                ? new LinkedHashMap<>(customClientSupplier.get())
+                : ModelClientFactory.createConfiguredClients(configStore);
+        if (clients.isEmpty()) {
+            statusLabel.setForeground(theme.statusWarn);
+            statusLabel.setText("No AI models connected yet — configuring providers...");
+            openProviderDialog(ModelProviderType.CLAUDE);
+            return;
+        }
+
+        String wsRoot = configStore.getWorkspaceRoot();
+        OrchestrationEngine.RunOptions options = buildCurrentRunOptions(clients, wsRoot);
+        ModelProviderType coderPref = options.roles().getCoder();
+        String coderName = coderPref != null ? coderPref.getShortName() : "Coder";
+
+        isRunning = true;
+        midPipelineApprovedInThisRun = false;
+        approveOutputHeaderBtn.setEnabled(false);
+        midRunApprovalBanner.setVisible(false);
+        cancelFlag = new AtomicBoolean(false);
+        runStartMillis = System.currentTimeMillis();
+        activeBannerBase = "Approved Output -> " + coderName + " Implementing Changes";
+        runProgressBar.setVisible(true);
+        stopBtn.setVisible(true);
+        runBtn.setEnabled(false);
+        statusLabel.setForeground(theme.textSecondary);
+        statusLabel.setText(activeBannerBase);
+        elapsedTimer.start();
+
+        coderVisualizerPanel.markApprovedAndCoderStarted(coderName, currentWorkspaceTargetLabel(), developerNotes);
+        outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
+
+        final AtomicBoolean thisRunCancel = cancelFlag;
+        final String runWsRoot = wsRoot;
+        final String origTask = !lastUserPromptText.isBlank()
+                ? lastUserPromptText
+                : (promptArea.getText() == null ? "" : promptArea.getText().trim());
+
+        Thread worker = new Thread(() -> {
+            OrchestrationEngine engine = new OrchestrationEngine(clients);
+            OrchestrationResult result = engine.executeApprovedCoderPass(
+                    origTask,
+                    approvedMarkdown,
+                    developerNotes,
+                    options,
+                    new OrchestrationListener() {
+                        @Override
+                        public void onStageStarted(String stageId, String stageName, ModelProviderType provider, String modelId) {
+                            SwingUtilities.invokeLater(() -> {
+                                String label = stageName + " — " + provider.getShortName()
+                                        + (modelId == null || modelId.isBlank() ? "" : " (" + modelId + ")");
+                                activeBannerBase = label;
+                                statusLabel.setText(label);
+                                upsertLiveStage(new StageResult(
+                                        stageId, stageName, "", provider, modelId, StageResult.Status.RUNNING, null, ""
+                                ));
+                                coderVisualizerPanel.appendCoderStageNote("Running " + label);
+                            });
+                        }
+
+                        @Override
+                        public void onStageCompleted(StageResult stageResult) {
+                            SwingUtilities.invokeLater(() -> {
+                                upsertLiveStage(stageResult);
+                                updateLiveProviderPane(stageResult.provider());
+                            });
+                        }
+
+                        @Override
+                        public void onLog(String message) {
+                            SwingUtilities.invokeLater(() -> {
+                                liveNotes.add(message);
+                                activeBannerBase = message;
+                                statusLabel.setText(message);
+                                renderLiveTimelineHtml();
+                                coderVisualizerPanel.appendCoderStageNote(message);
+                            });
+                        }
+                    },
+                    thisRunCancel::get
+            );
+
+            List<ProposedChangeEntry> computedChanges = computeChangeEntries(runWsRoot, result.proposedChanges());
+            SwingUtilities.invokeLater(() -> finishOrchestrationOnEdt(result, computedChanges, runWsRoot, coderName, true));
+        }, "TriModelDesktop-ApprovedCoder");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private List<ProposedChangeEntry> computeChangeEntries(String wsRoot, List<ProposedFileChange> changes) {
+        List<ProposedChangeEntry> out = new ArrayList<>();
+        if (changes == null) return out;
+        for (ProposedFileChange ch : changes) {
+            StudioWorkspaceService.FileDiffResult diff = (ch.hasExplicitPath() && !ch.filePath().isBlank())
+                    ? workspaceService.computeDiff(wsRoot, ch.filePath(), ch.code())
+                    : null;
+            out.add(new ProposedChangeEntry(ch, diff));
+        }
+        return out;
+    }
+
+    private String getActiveApprovableMarkdown() {
+        if (outputTabs != null) {
+            int tab = outputTabs.getSelectedIndex();
+            String candidate = switch (tab) {
+                case 2 -> lastProviderMarkdown.getOrDefault(ModelProviderType.CLAUDE, "");
+                case 3 -> lastProviderMarkdown.getOrDefault(ModelProviderType.CHATGPT, "");
+                case 4 -> lastProviderMarkdown.getOrDefault(ModelProviderType.GEMINI, "");
+                default -> lastFinalMarkdown;
+            };
+            if (candidate != null && !candidate.isBlank()) {
+                return candidate;
+            }
+        }
+        return lastFinalMarkdown == null ? "" : lastFinalMarkdown;
+    }
+
+    private String currentWorkspaceTargetLabel() {
+        String wsRoot = configStore.getWorkspaceRoot();
+        SshMountService.ActiveSshMount activeSsh = sshMountService.getActiveMount();
+        if (activeSsh != null && sshMountService.isMountedWorkspace(wsRoot)) {
+            return "SSH " + activeSsh.displayBadge();
+        }
+        if (wsRoot == null || wsRoot.isBlank()) {
+            return "(No workspace selected)";
+        }
+        Path p = Path.of(wsRoot);
+        return p.getFileName() != null ? "Local: " + p.getFileName() : wsRoot;
     }
 
     private void upsertLiveStage(StageResult incoming) {
@@ -1378,7 +1732,7 @@ public final class TriModelDesktopFrame extends JFrame {
         } else {
             liveStages.add(incoming);
         }
-        outputTabs.setTitleAt(1, "  Stage Timeline (" + liveStages.size() + ")  ");
+        outputTabs.setTitleAt(1, " Timeline (" + liveStages.size() + ") ");
         renderLiveTimelineHtml();
     }
 
@@ -1459,9 +1813,17 @@ public final class TriModelDesktopFrame extends JFrame {
         timelinePane.setText(DesktopMarkdownRenderer.toHtmlDocument(md.toString(), theme));
     }
 
-    private void finishOrchestrationOnEdt(OrchestrationResult result, List<ProposedChangeEntry> computedChanges) {
+    private void finishOrchestrationOnEdt(
+            OrchestrationResult result,
+            List<ProposedChangeEntry> preApplyComputedChanges,
+            String runWsRoot,
+            String coderName,
+            boolean wasDedicatedApprovedCoderPass
+    ) {
         elapsedTimer.stop();
         isRunning = false;
+        pendingGateFuture = null;
+        midRunApprovalBanner.setVisible(false);
         runProgressBar.setVisible(false);
         stopBtn.setVisible(false);
         runBtn.setEnabled(true);
@@ -1480,35 +1842,147 @@ public final class TriModelDesktopFrame extends JFrame {
         telemetryLabel.setText(String.format(Locale.US, "%.1fs • %d in / %d out tokens",
                 secs, result.totalInputTokens(), result.totalOutputTokens()));
 
-        liveStages.clear();
-        liveStages.addAll(result.stages());
-        outputTabs.setTitleAt(1, "  Stage Timeline (" + liveStages.size() + ")  ");
+        if (!wasDedicatedApprovedCoderPass) {
+            liveStages.clear();
+            liveStages.addAll(result.stages());
+        }
+        outputTabs.setTitleAt(1, " Timeline (" + liveStages.size() + ") ");
         renderLiveTimelineHtml();
 
         for (ModelProviderType p : ModelProviderType.values()) {
             updateLiveProviderPane(p);
         }
 
-        lastFinalMarkdown = result.finalOutput();
-        if (!lastFinalMarkdown.isBlank()) {
+        if (!result.finalOutput().isBlank()) {
+            lastFinalMarkdown = result.finalOutput();
             finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(lastFinalMarkdown, theme));
             finalOutputPane.setCaretPosition(0);
-            outputTabs.setSelectedIndex(0);
         }
 
         changeListModel.clear();
-        for (ProposedChangeEntry entry : computedChanges) {
+        for (ProposedChangeEntry entry : preApplyComputedChanges) {
             changeListModel.addElement(entry);
         }
-        outputTabs.setTitleAt(5, "  Code Changes & Diff (" + changeListModel.size() + ")  ");
+        outputTabs.setTitleAt(5, " Code Changes (" + changeListModel.size() + ") ");
         if (!changeListModel.isEmpty()) {
             changeList.setSelectedIndex(0);
         }
         refreshChangesInspector();
+
+        boolean approvedFlow = wasDedicatedApprovedCoderPass || midPipelineApprovedInThisRun;
+        midPipelineApprovedInThisRun = false;
+
+        if (approvedFlow) {
+            if (result.cancelled() || (result.hasErrors() && result.finalOutput().isBlank())) {
+                coderVisualizerPanel.markCoderFailed(result.cancelled() ? "Cancelled by user." : result.errorSummary());
+            } else {
+                visualizeAndApplyApprovedChanges(coderName, preApplyComputedChanges, runWsRoot);
+            }
+            outputTabs.setSelectedIndex(CODER_LIVE_TAB_INDEX);
+        } else {
+            if (!lastFinalMarkdown.isBlank()) {
+                outputTabs.setSelectedIndex(0);
+                coderVisualizerPanel.notifyOutputReadyForApproval(result.mode().getDisplayName(), preApplyComputedChanges.size());
+            }
+        }
+
+        approveOutputHeaderBtn.setEnabled(!getActiveApprovableMarkdown().isBlank());
+        coderVisualizerPanel.refreshActionButtons();
+        refreshHeaderBadges();
+    }
+
+    private void visualizeAndApplyApprovedChanges(
+            String coderName,
+            List<ProposedChangeEntry> preApplyEntries,
+            String wsRoot
+    ) {
+        stagedVisualizerChanges.clear();
+        List<StudioWorkspaceService.FileWriteRequest> writeReqs = new ArrayList<>();
+        for (ProposedChangeEntry e : preApplyEntries) {
+            ProposedFileChange ch = e.change();
+            if (ch.hasExplicitPath() && !ch.filePath().isBlank()) {
+                stagedVisualizerChanges.add(ch);
+                if (e.diff() == null || (!e.diff().identical() && (e.diff().error() == null || e.diff().error().isBlank()))) {
+                    writeReqs.add(new StudioWorkspaceService.FileWriteRequest(ch.filePath(), ch.code()));
+                }
+            }
+        }
+
+        String targetBadge = currentWorkspaceTargetLabel();
+        boolean canWriteWs = !wsRoot.isBlank() && workspaceService.validateWorkspaceRoot(wsRoot) == null;
+        boolean autoWrite = coderVisualizerPanel.isAutoApplySelected() && canWriteWs && !writeReqs.isEmpty();
+
+        StudioWorkspaceService.ApplyOutcome applyOut = null;
+        if (autoWrite) {
+            applyOut = workspaceService.applyChanges(wsRoot, writeReqs);
+        }
+
+        List<CoderExecutionVisualizerPanel.FileOperationCard> cards = new ArrayList<>();
+        for (ProposedChangeEntry e : preApplyEntries) {
+            ProposedFileChange ch = e.change();
+            StudioWorkspaceService.FileDiffResult d = e.diff();
+            CoderExecutionVisualizerPanel.FileApplyStatus cardStatus;
+            if (d != null && d.error() != null && !d.error().isBlank()) {
+                cardStatus = CoderExecutionVisualizerPanel.FileApplyStatus.BLOCKED;
+            } else if (d != null && d.identical()) {
+                cardStatus = CoderExecutionVisualizerPanel.FileApplyStatus.IDENTICAL;
+            } else if (applyOut != null && applyOut.success() && applyOut.appliedFiles().contains(ch.filePath())) {
+                cardStatus = CoderExecutionVisualizerPanel.FileApplyStatus.WRITTEN;
+            } else {
+                cardStatus = CoderExecutionVisualizerPanel.FileApplyStatus.STAGED;
+            }
+            cards.add(new CoderExecutionVisualizerPanel.FileOperationCard(ch, d, cardStatus, targetBadge));
+        }
+
+        String applyErr = (applyOut != null && !applyOut.success()) ? applyOut.error() : null;
+        coderVisualizerPanel.presentCoderFileOperations(
+                coderName,
+                cards,
+                applyOut != null && applyOut.success(),
+                targetBadge,
+                applyErr
+        );
+
+        if (applyOut != null && applyOut.success()) {
+            statusLabel.setForeground(theme.statusOk);
+            statusLabel.setText("Coder applied " + applyOut.appliedFiles().size() + " approved file change(s) to " + targetBadge);
+            recomputeCurrentChangeDiffs();
+        }
+    }
+
+    private void writeStagedVisualizerChanges() {
+        if (stagedVisualizerChanges.isEmpty()) {
+            return;
+        }
+        String wsRoot = configStore.getWorkspaceRoot();
+        if (wsRoot.isBlank()) {
+            chooseWorkspaceFolderDialog();
+            wsRoot = configStore.getWorkspaceRoot();
+            if (wsRoot.isBlank()) return;
+        }
+        List<ProposedChangeEntry> preApply = computeChangeEntries(wsRoot, stagedVisualizerChanges);
+        ModelProviderType coderType = (ModelProviderType) coderCombo.getSelectedItem();
+        String coderName = coderType != null ? coderType.getShortName() : "Coder";
+
+        boolean prevAuto = coderVisualizerPanel.isAutoApplySelected();
+        coderVisualizerPanel.setAutoApplySelected(true);
+        try {
+            visualizeAndApplyApprovedChanges(coderName, preApply, wsRoot);
+        } finally {
+            coderVisualizerPanel.setAutoApplySelected(prevAuto);
+        }
+        coderVisualizerPanel.refreshActionButtons();
         refreshHeaderBadges();
     }
 
     public void stopOrchestrationRun() {
+        CompletableFuture<OrchestrationEngine.ApprovalDecision> gate = pendingGateFuture;
+        if (gate != null) {
+            pendingGateFuture = null;
+            midRunApprovalBanner.setVisible(false);
+            coderVisualizerPanel.markGateDeclined();
+            gate.complete(OrchestrationEngine.ApprovalDecision.reject());
+        }
         if (isRunning) {
             cancelFlag.set(true);
             statusLabel.setForeground(theme.statusWarn);
@@ -1671,6 +2145,7 @@ public final class TriModelDesktopFrame extends JFrame {
                     : "";
             statusLabel.setForeground(theme.statusOk);
             statusLabel.setText("Undid last apply" + suffix + ": " + String.join(", ", outcome.restoredFiles()));
+            coderVisualizerPanel.markChangesUndone(outcome.restoredFiles(), currentWorkspaceTargetLabel());
             refreshHeaderBadges();
             recomputeCurrentChangeDiffs();
         } else {
@@ -1802,6 +2277,19 @@ public final class TriModelDesktopFrame extends JFrame {
 
     public int getExtractedChangeCountForTest() {
         return changeListModel.size();
+    }
+
+    public CoderExecutionVisualizerPanel getCoderVisualizerForTest() {
+        return coderVisualizerPanel;
+    }
+
+    public void setPauseBeforeCoderForTest(boolean pause) {
+        pauseBeforeCoderCheck.setSelected(pause);
+        configStore.setPauseForApprovalBeforeCoder(pause);
+    }
+
+    public boolean isAwaitingApprovalGateForTest() {
+        return pendingGateFuture != null;
     }
 
     private static final class StatusDotIcon implements Icon {

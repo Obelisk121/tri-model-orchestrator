@@ -53,6 +53,8 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         public String workspaceRoot = "";
         public List<String> authorizedDirectories = new ArrayList<>();
         public boolean authorizeWorkspaceByDefault = true;
+        public boolean pauseForApprovalBeforeCoder = false;
+        public boolean autoApplyApprovedCoderChanges = true;
         public List<SshMountService.SshMountProfile> sshProfiles = new ArrayList<>();
     }
 
@@ -327,6 +329,22 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
 
     public synchronized void setAuthorizeWorkspaceByDefault(boolean authorize) {
         state.authorizeWorkspaceByDefault = authorize;
+    }
+
+    public synchronized boolean isPauseForApprovalBeforeCoder() {
+        return state.pauseForApprovalBeforeCoder;
+    }
+
+    public synchronized void setPauseForApprovalBeforeCoder(boolean pause) {
+        state.pauseForApprovalBeforeCoder = pause;
+    }
+
+    public synchronized boolean isAutoApplyApprovedCoderChanges() {
+        return state.autoApplyApprovedCoderChanges;
+    }
+
+    public synchronized void setAutoApplyApprovedCoderChanges(boolean autoApply) {
+        state.autoApplyApprovedCoderChanges = autoApply;
     }
 
     public synchronized List<SshMountService.SshMountProfile> getSshProfiles() {

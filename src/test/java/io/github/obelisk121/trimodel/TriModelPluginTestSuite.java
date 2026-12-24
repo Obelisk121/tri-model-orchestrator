@@ -93,6 +93,7 @@ public final class TriModelPluginTestSuite {
         runTest("Standalone Tri-Model AI Studio (HTTP, CSRF guard, SSE orchestration, workspace diff/apply/undo)", TriModelPluginTestSuite::testStandaloneStudioServerAndWorkspaceDiffApplyUndo);
         runTest("Native Desktop GUI Frame, Icon Renderer, Theme Switch & Live Swing Orchestration", TriModelPluginTestSuite::testNativeDesktopGuiFrameAndMarkdownRenderer);
         runTest("SSH Remote Directory Mount (tar guards, saved profiles, live sshd browse/mount/apply/undo/sync)", TriModelPluginTestSuite::testSshRemoteMountBrowseSyncWriteThroughApplyAndUndo);
+        runTest("Approve Output -> Coder Live Execution & File-Change Visualizer (gate, post-run & GUI)", TriModelPluginTestSuite::testApproveOutputAndCoderLiveChangesVisualizer);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -2297,6 +2298,170 @@ public final class TriModelPluginTestSuite {
         byte[] bytes = padded.getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(bytes, 0, buf, offset, Math.min(bytes.length, digits));
         buf[offset + digits] = 0;
+    }
+
+    private static void testApproveOutputAndCoderLiveChangesVisualizer() throws Exception {
+        // 1. Engine mid-pipeline ApprovalGate: decline stops before Coder; approve forwards developer notes to Coder
+        AtomicInteger coderCalls = new AtomicInteger(0);
+        AtomicReference<String> lastCoderPrompt = new AtomicReference<>("");
+
+        Map<ModelProviderType, ModelClient> clients = new EnumMap<>(ModelProviderType.class);
+        clients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req -> "Blueprint: add clamp_score(x) to scorer.py"));
+        clients.put(ModelProviderType.CLAUDE, stub(ModelProviderType.CLAUDE, req -> {
+            coderCalls.incrementAndGet();
+            lastCoderPrompt.set(req.userPrompt());
+            return "### FILE: scorer.py\n```python\ndef clamp_score(x: int) -> int:\n    return max(0, min(100, x))\n```";
+        }));
+        clients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req -> "Verified clamp bounds.\nVERDICT: APPROVE"));
+
+        OrchestrationEngine engine = new OrchestrationEngine(clients);
+        OrchestrationEngine.RunOptions pipeOpts = new OrchestrationEngine.RunOptions(
+                OrchestrationMode.PIPELINE, new RoleAssignment(), List.of(), List.of(), 1, false, 4096, 30, ""
+        );
+
+        OrchestrationResult declinedRes = engine.execute(
+                "Add score clamping",
+                pipeOpts,
+                OrchestrationListener.NO_OP,
+                () -> false,
+                (title, stage, planMd) -> OrchestrationEngine.ApprovalDecision.reject()
+        );
+        assertEquals(0, coderCalls.get(), "Declining at approval gate prevents Coder from running");
+        assertTrue(declinedRes.finalOutput().contains("Paused Before Coder Implementation"),
+                "Declined gate preserves Architect blueprint");
+
+        OrchestrationResult approvedRes = engine.execute(
+                "Add score clamping",
+                pipeOpts,
+                OrchestrationListener.NO_OP,
+                () -> false,
+                (title, stage, planMd) -> OrchestrationEngine.ApprovalDecision.approve("Ensure upper bound is 100")
+        );
+        assertTrue(coderCalls.get() >= 1, "Approving at gate invokes Coder stage");
+        assertTrue(lastCoderPrompt.get().contains("Ensure upper bound is 100"),
+                "Developer approval directive passed into Coder prompt");
+        assertEquals(1, approvedRes.proposedChanges().size(), "Approved pipeline produced scorer.py file change");
+
+        // 2. Engine post-run executeApprovedCoderPass on any audit/synthesis output
+        OrchestrationResult dedicatedCoderRes = engine.executeApprovedCoderPass(
+                "Audit scorer.py",
+                "Audit Finding: clamp_score must cap values between 0 and 100.",
+                "Write complete scorer.py",
+                pipeOpts,
+                OrchestrationListener.NO_OP,
+                () -> false
+        );
+        assertTrue(!dedicatedCoderRes.hasErrors(), "executeApprovedCoderPass succeeded");
+        assertEquals(1, dedicatedCoderRes.proposedChanges().size(), "executeApprovedCoderPass extracted scorer.py");
+
+        // 3. Live Swing Desktop GUI Approval Gate Banner + Java2D CoderExecutionVisualizerPanel + Auto-Apply + Screenshots
+        if (java.awt.GraphicsEnvironment.isHeadless()) {
+            return;
+        }
+
+        Path tempRoot = Files.createTempDirectory("trimodel-approve-viz-");
+        Path wsDir = Files.createDirectories(tempRoot.resolve("checkout-service"));
+        Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+        String origCode = "def calc_discount(price):\n    return price * 0.85\n";
+        Files.writeString(wsDir.resolve("discount.py"), origCode, StandardCharsets.UTF_8);
+
+        try {
+            StudioWorkspaceService wsService = new StudioWorkspaceService();
+            StudioConfigStore cfgStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), wsDir.toString());
+
+            String updatedDiscount = "def calc_discount(price: float) -> float:\n    if price < 0:\n        raise ValueError('negative price')\n    return round(price * 0.85, 2)\n";
+            String newTestDiscount = "from discount import calc_discount\n\ndef test_discount():\n    assert calc_discount(100.0) == 85.0\n";
+
+            Map<ModelProviderType, ModelClient> guiClients = new EnumMap<>(ModelProviderType.class);
+            guiClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req ->
+                    "### Architecture Blueprint\n1. Reject negative `price` in `discount.py` and round to 2 decimals.\n2. Create `test_discount.py`."));
+            guiClients.put(ModelProviderType.CLAUDE, stub(ModelProviderType.CLAUDE, req ->
+                    "| Action | File Path | Summary |\n|---|---|---|\n| MODIFY | discount.py | Add negative guard |\n| CREATE | test_discount.py | Add unit test |\n\n"
+                            + "### FILE: discount.py\n```python\n" + updatedDiscount + "```\n"
+                            + "### FILE: test_discount.py\n```python\n" + newTestDiscount + "```"));
+            guiClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req ->
+                    "All topics verified.\nVERDICT: APPROVE"));
+
+            final TriModelDesktopFrame[] holder = new TriModelDesktopFrame[1];
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                TriModelDesktopFrame f = new TriModelDesktopFrame(cfgStore, wsService, () -> guiClients);
+                f.setSize(1340, 840);
+                f.setVisible(true);
+                f.setPauseBeforeCoderForTest(true);
+                f.getPromptAreaForTest().setText("Validate negative price in discount.py and add unit tests.");
+                f.startOrchestrationRun();
+                holder[0] = f;
+            });
+
+            // Wait until Stage 1 Architect finishes and pauses at the interactive approval gate
+            long gateDeadline = System.currentTimeMillis() + 8_000L;
+            boolean reachedGate = false;
+            while (System.currentTimeMillis() < gateDeadline) {
+                final boolean[] waiting = {false};
+                javax.swing.SwingUtilities.invokeAndWait(() -> waiting[0] = holder[0].isAwaitingApprovalGateForTest());
+                if (waiting[0]) {
+                    reachedGate = true;
+                    break;
+                }
+                Thread.sleep(40);
+            }
+            assertTrue(reachedGate, "Desktop pipeline paused at interactive Approval Gate after Architect stage");
+            assertEquals(origCode, Files.readString(wsDir.resolve("discount.py"), StandardCharsets.UTF_8),
+                    "Workspace file untouched before developer approves output");
+
+            String shotDirProp = System.getProperty("trimodel.screenshot.dir", "").trim();
+            if (!shotDirProp.isEmpty()) {
+                Thread.sleep(150);
+                Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(holder[0].getRootPane(), shotDir.resolve("desktop_approval_gate_dark.png")));
+            }
+
+            // Approve output -> switches to Approve & Coder Live visualizer tab and writes changes automatically!
+            javax.swing.SwingUtilities.invokeAndWait(() ->
+                    holder[0].handleApprovalAndRunCoder("Raise ValueError on negative price and round to cents"));
+
+            long runDeadline = System.currentTimeMillis() + 10_000L;
+            while (System.currentTimeMillis() < runDeadline) {
+                final boolean[] finished = {false};
+                javax.swing.SwingUtilities.invokeAndWait(() -> finished[0] = !holder[0].isRunningForTest());
+                if (finished[0]) break;
+                Thread.sleep(50);
+            }
+
+            final int[] activeTab = {-1};
+            final int[] vizCardCount = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                activeTab[0] = holder[0].getOutputTabsForTest().getSelectedIndex();
+                vizCardCount[0] = holder[0].getCoderVisualizerForTest().getFileOperationCount();
+            });
+            assertEquals(TriModelDesktopFrame.CODER_LIVE_TAB_INDEX, activeTab[0],
+                    "Approving output focuses the Approve & Coder Live visualizer tab");
+            assertEquals(2, vizCardCount[0], "Visualizer displays 2 file operation cards (discount.py + test_discount.py)");
+            assertEquals(updatedDiscount.stripTrailing(), Files.readString(wsDir.resolve("discount.py"), StandardCharsets.UTF_8).stripTrailing(),
+                    "Approved Coder automatically updated discount.py on disk");
+            assertEquals(newTestDiscount.stripTrailing(), Files.readString(wsDir.resolve("test_discount.py"), StandardCharsets.UTF_8).stripTrailing(),
+                    "Approved Coder automatically created test_discount.py on disk");
+            assertEquals(1, wsService.getUndoDepth(), "Atomic Undo backup recorded for approved Coder changes");
+
+            if (!shotDirProp.isEmpty()) {
+                Thread.sleep(150);
+                Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(holder[0].getRootPane(), shotDir.resolve("desktop_coder_visualizer_dark.png")));
+            }
+
+            javax.swing.SwingUtilities.invokeAndWait(() -> holder[0].dispose());
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
     }
 
     private static void saveComponentSnapshot(java.awt.Component comp, Path outPng) {

@@ -123,6 +123,25 @@ public final class OrchestrationEngine {
         }
     }
 
+    public record ApprovalDecision(boolean approved, String developerNotes) {
+        public ApprovalDecision {
+            developerNotes = developerNotes == null ? "" : developerNotes.trim();
+        }
+
+        public static ApprovalDecision approve(String notes) {
+            return new ApprovalDecision(true, notes);
+        }
+
+        public static ApprovalDecision reject() {
+            return new ApprovalDecision(false, "");
+        }
+    }
+
+    @FunctionalInterface
+    public interface ApprovalGate {
+        ApprovalDecision awaitApproval(String gateTitle, StageResult planStage, String planMarkdown);
+    }
+
     private final Map<ModelProviderType, ModelClient> clients;
 
     public OrchestrationEngine(Map<ModelProviderType, ModelClient> clients) {
@@ -137,6 +156,16 @@ public final class OrchestrationEngine {
             RunOptions options,
             OrchestrationListener listener,
             BooleanSupplier isCancelled
+    ) {
+        return execute(userPrompt, options, listener, isCancelled, null);
+    }
+
+    public OrchestrationResult execute(
+            String userPrompt,
+            RunOptions options,
+            OrchestrationListener listener,
+            BooleanSupplier isCancelled,
+            ApprovalGate approvalGate
     ) {
         OrchestrationListener cb = listener == null ? OrchestrationListener.NO_OP : listener;
         BooleanSupplier cancel = isCancelled == null ? () -> false : isCancelled;
@@ -167,7 +196,7 @@ public final class OrchestrationEngine {
 
         try {
             String finalOutput = switch (options.mode()) {
-                case PIPELINE -> runPipeline(userPrompt, basePromptWithContext, options, stages, cb, cancel);
+                case PIPELINE -> runPipeline(userPrompt, basePromptWithContext, options, stages, cb, cancel, approvalGate);
                 case ITERATIVE_LOOP -> runIterativeLoop(userPrompt, basePromptWithContext, options, stages, cb, cancel, pool);
                 case PARALLEL_COUNCIL -> runParallelCouncil(userPrompt, basePromptWithContext, options, stages, cb, cancel, pool);
                 case DEEP_ANALYSIS -> runDeepAnalysis(userPrompt, basePromptWithContext, options, stages, cb, cancel, pool);
@@ -220,13 +249,101 @@ public final class OrchestrationEngine {
         }
     }
 
+    /**
+     * Executes an explicit developer-approved Coder implementation pass on any reviewed plan, audit,
+     * council synthesis, or stage output, producing complete ready-to-apply file changes.
+     */
+    public OrchestrationResult executeApprovedCoderPass(
+            String originalTaskPrompt,
+            String approvedOutputMarkdown,
+            String developerApprovalNotes,
+            RunOptions options,
+            OrchestrationListener listener,
+            BooleanSupplier isCancelled
+    ) {
+        OrchestrationListener cb = listener == null ? OrchestrationListener.NO_OP : listener;
+        BooleanSupplier cancel = isCancelled == null ? () -> false : isCancelled;
+        long startNanos = System.nanoTime();
+
+        if (approvedOutputMarkdown == null || approvedOutputMarkdown.isBlank()) {
+            String err = "Approved output is empty — nothing for Coder to implement.";
+            cb.onFailed(err);
+            return emptyError(options.mode(), originalTaskPrompt == null ? "" : originalTaskPrompt, err, 0);
+        }
+        if (clients.isEmpty()) {
+            String err = "No AI models are configured and enabled.";
+            cb.onFailed(err);
+            return emptyError(options.mode(), originalTaskPrompt == null ? "" : originalTaskPrompt, err, 0);
+        }
+
+        List<StageResult> stages = Collections.synchronizedList(new ArrayList<>());
+        ModelClient coder = resolveClient(options.roles().getCoder(), "Approved Coder", cb);
+
+        StringBuilder prompt = new StringBuilder();
+        if (originalTaskPrompt != null && !originalTaskPrompt.isBlank()) {
+            prompt.append("## Original Developer Task\n").append(originalTaskPrompt.trim()).append("\n\n");
+        }
+        String ctx = fullContextBlock(options);
+        if (!ctx.isBlank()) {
+            prompt.append(ctx.trim()).append("\n\n");
+        }
+        prompt.append("## Developer-Approved Output / Specification to Implement\n")
+                .append(compactPeerHandoff(approvedOutputMarkdown.trim()))
+                .append("\n");
+        if (developerApprovalNotes != null && !developerApprovalNotes.isBlank()) {
+            prompt.append("\n## Additional Developer Approval Instructions\n")
+                    .append(developerApprovalNotes.trim())
+                    .append("\n");
+        }
+
+        StageResult coderStage = runStage(
+                "approved-coder-impl",
+                "Approved Output -> Coder Implementation",
+                "Implements developer-approved changes across workspace files",
+                coder,
+                PromptTemplates.approvedCoderImplementationSystem(options.agentSkills(), options.customSystemInstructions()),
+                prompt.toString(),
+                options.history(),
+                options,
+                stages,
+                cb,
+                cancel
+        );
+
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        long totalIn = coderStage.response() != null ? coderStage.response().inputTokens() : 0L;
+        long totalOut = coderStage.response() != null ? coderStage.response().outputTokens() : 0L;
+        String finalOut = coderStage.isSuccess() ? coderStage.response().content() : "";
+        String errSummary = (!coderStage.isSuccess() && coderStage.response() != null)
+                ? coderStage.response().errorMessage()
+                : "";
+        List<StageResult> snapshot = new ArrayList<>(stages);
+        List<ProposedFileChange> changes = extractChangesFromResult(finalOut, snapshot);
+
+        OrchestrationResult result = new OrchestrationResult(
+                options.mode(),
+                originalTaskPrompt == null ? "Implement approved output" : originalTaskPrompt,
+                snapshot,
+                finalOut,
+                changes,
+                elapsedMs,
+                totalIn,
+                totalOut,
+                cancel.getAsBoolean(),
+                errSummary
+        );
+        cb.onCompleted(result);
+        return result;
+    }
+
     private String runPipeline(
             String rawPrompt,
             String basePromptWithContext,
             RunOptions options,
             List<StageResult> stages,
             OrchestrationListener cb,
-            BooleanSupplier cancel
+            BooleanSupplier cancel,
+            ApprovalGate approvalGate
     ) {
         RoleAssignment roles = options.roles();
         AgentSkillConfig skills = options.agentSkills();
@@ -251,11 +368,33 @@ public final class OrchestrationEngine {
         );
         if (cancel.getAsBoolean()) return cancelledSummary(stages);
 
+        String approvalNotesBlock = "";
+        if (approvalGate != null && s1.isSuccess()) {
+            cb.onLog("Waiting for developer approval of Architecture & Plan before Coder modifies code...");
+            ApprovalDecision decision = approvalGate.awaitApproval(
+                    "Approve Architecture & Plan before Coder writes code",
+                    s1,
+                    s1.response().content()
+            );
+            if (cancel.getAsBoolean()) {
+                return cancelledSummary(stages);
+            }
+            if (decision == null || !decision.approved()) {
+                cb.onLog("Developer paused/declined Coder stage at approval gate.");
+                return "## Architecture & Plan (Paused Before Coder Implementation)\n\n" + s1.response().content();
+            }
+            cb.onLog("Developer approved plan — dispatching to Coder (" + coder.getProviderType().getShortName() + ")...");
+            if (!decision.developerNotes().isBlank()) {
+                approvalNotesBlock = "\n\n## Developer Approval Directives for Coder\n" + decision.developerNotes();
+            }
+        }
+
         // Stage 2: Coder (audits Architect's blueprint independently before coding)
         String archLabel = peerLabel(s1.provider(), "Prior Agent (Architect)", skills);
         String coderPrompt = basePromptWithContext
-                + (s1.isSuccess() ? "\n\n## Architecture Blueprint (from " + archLabel + " — treat as unverified until checked)\n"
-                + s1.response().content() : "");
+                + (s1.isSuccess() ? "\n\n## Architecture Blueprint (from " + archLabel + " — approved for implementation)\n"
+                + s1.response().content() : "")
+                + approvalNotesBlock;
         StageResult s2 = runStage(
                 "pipeline-2-coder",
                 "2. Independent Verification & Implementation",
@@ -281,6 +420,7 @@ public final class OrchestrationEngine {
         String reviewPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
                 + fullContextBlock(options)
                 + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
+                + approvalNotesBlock
                 + "\n## Proposed Implementation (" + coderLabel + ")\n"
                 + s2.response().content();
         StageResult s3 = runStage(
@@ -303,6 +443,7 @@ public final class OrchestrationEngine {
         String finalizerPrompt = "## Original Developer Request\n" + rawPrompt + "\n\n"
                 + fullContextBlock(options)
                 + (s1.isSuccess() ? "\n## Architecture Blueprint (" + archLabel + ")\n" + s1.response().content() + "\n" : "")
+                + approvalNotesBlock
                 + "\n## Implementation (" + coderLabel + ")\n" + s2.response().content() + "\n"
                 + (s3.isSuccess() ? "\n## Independent Review (" + reviewerLabel + ")\n" + s3.response().content() : "");
         StageResult s4 = runStage(

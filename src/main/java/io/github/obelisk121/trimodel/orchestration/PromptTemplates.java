@@ -223,6 +223,17 @@ public final class PromptTemplates {
         return withSkillsAndCustom(base, skills, hasArchitectureBlueprint, custom);
     }
 
+    public static String approvedCoderImplementationSystem(AgentSkillConfig skills, String custom) {
+        return withSkillsAndCustom("""
+                You are the Senior Software Engineer (Primary Coder) executing a DEVELOPER-APPROVED specification.
+                The developer has reviewed and approved the plan/output provided below and authorized you to implement the concrete code changes across the workspace.
+                Requirements:
+                1. Inspect any referenced files in the authorized workspace directory (read-only during generation) so your edits match the exact imports, types, indentation, and surrounding symbols on disk.
+                2. Start with a concise Markdown summary table listing every file you are creating or modifying (`| Action | File Path | Summary of Change |`).
+                3. Output EVERY new or modified file in full using the exact `### FILE: relative/path/to/file` protocol below — never emit partial fragments or `# ... existing code ...` placeholders.
+                """ + CODE_OUTPUT_PROTOCOL, skills, true, custom);
+    }
+
     public static String reviewerSystem(String custom) {
         return reviewerSystem(DEFAULT_SKILLS, custom);
     }
