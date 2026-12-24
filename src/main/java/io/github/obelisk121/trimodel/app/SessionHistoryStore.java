@@ -52,11 +52,10 @@ public final class SessionHistoryStore {
                 }
                 return Instant.now();
             })
-            .setPrettyPrinting()
             .create();
-    private static final int MAX_SESSIONS = 40;
-    private static final int MAX_TURNS_PER_SESSION = 20;
-    private static final int MAX_TEXT_FIELD_CHARS = 90_000;
+    private static final int MAX_SESSIONS = 25;
+    private static final int MAX_TURNS_PER_SESSION = 15;
+    private static final int MAX_TEXT_FIELD_CHARS = 64_000;
     private static final DateTimeFormatter SHORT_TIME_FMT =
             DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault());
 
@@ -210,9 +209,8 @@ public final class SessionHistoryStore {
 
     public synchronized void loadFromDisk() {
         if (historyFile != null && Files.isRegularFile(historyFile)) {
-            try {
-                String json = Files.readString(historyFile, StandardCharsets.UTF_8);
-                PersistedHistoryRoot parsed = GSON.fromJson(json, PersistedHistoryRoot.class);
+            try (var reader = Files.newBufferedReader(historyFile, StandardCharsets.UTF_8)) {
+                PersistedHistoryRoot parsed = GSON.fromJson(reader, PersistedHistoryRoot.class);
                 if (parsed != null && parsed.sessions != null) {
                     this.root = parsed;
                 }
@@ -233,7 +231,9 @@ public final class SessionHistoryStore {
                 Files.createDirectories(parent);
             }
             Path tmp = historyFile.resolveSibling(historyFile.getFileName() + ".tmp");
-            Files.writeString(tmp, GSON.toJson(root), StandardCharsets.UTF_8);
+            try (var writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+                GSON.toJson(root, writer);
+            }
             try {
                 Files.setPosixFilePermissions(tmp, Set.of(
                         PosixFilePermission.OWNER_READ,
@@ -379,11 +379,13 @@ public final class SessionHistoryStore {
         } else {
             turn.stages.add(rec);
         }
-        if (liveProviderMd != null) {
+        if (turn.stages.isEmpty() && liveProviderMd != null) {
             turn.providerMarkdown.clear();
             for (Map.Entry<ModelProviderType, String> e : liveProviderMd.entrySet()) {
                 turn.providerMarkdown.put(e.getKey(), clip(e.getValue(), MAX_TEXT_FIELD_CHARS));
             }
+        } else {
+            turn.providerMarkdown.clear();
         }
         active.updatedAtMs = System.currentTimeMillis();
         saveToDisk();
@@ -435,8 +437,9 @@ public final class SessionHistoryStore {
             turn.stages.add(SavedStageRecord.fromStageResult(sr));
         }
 
+        // Only store providerMarkdown separately if stages list is empty (avoids 2x storage in RAM & JSON)
         turn.providerMarkdown.clear();
-        if (providerMd != null) {
+        if (turn.stages.isEmpty() && providerMd != null) {
             for (Map.Entry<ModelProviderType, String> e : providerMd.entrySet()) {
                 turn.providerMarkdown.put(e.getKey(), clip(e.getValue(), MAX_TEXT_FIELD_CHARS));
             }
@@ -505,17 +508,32 @@ public final class SessionHistoryStore {
             root.sessions = new ArrayList<>();
         }
         root.sessions.removeIf(s -> s == null || s.id == null || s.id.isBlank());
+        while (root.sessions.size() > MAX_SESSIONS) {
+            root.sessions.remove(root.sessions.size() - 1);
+        }
         for (SavedSession s : root.sessions) {
             if (s.conversationHistory == null) s.conversationHistory = new ArrayList<>();
             if (s.turns == null) s.turns = new ArrayList<>();
+            while (s.turns.size() > MAX_TURNS_PER_SESSION) {
+                s.turns.remove(0);
+            }
             if (s.title == null || s.title.isBlank()) s.title = "Session";
-            for (SavedTurn t : s.turns) {
+            boolean isActive = s.id.equals(root.activeSessionId);
+            for (int ti = 0; ti < s.turns.size(); ti++) {
+                SavedTurn t = s.turns.get(ti);
                 if (t.providerMarkdown == null) t.providerMarkdown = new EnumMap<>(ModelProviderType.class);
                 if (t.stages == null) t.stages = new ArrayList<>();
                 if (t.proposedChanges == null) t.proposedChanges = new ArrayList<>();
-                // Mark any leftover RUNNING turn from a prior JVM exit as INTERRUPTED so user can 1-click Retry!
-                if ("RUNNING".equals(t.status) && System.currentTimeMillis() - s.updatedAtMs > 15_000L) {
-                    // Only normalize during initial load if not currently running; safe even on save after run finishes
+                if (!t.stages.isEmpty() && !t.providerMarkdown.isEmpty()) {
+                    t.providerMarkdown.clear();
+                }
+                // Trim bulky thinking traces on older non-active turns to keep RAM & disk footprint lean
+                if (!isActive && ti < s.turns.size() - 2) {
+                    for (SavedStageRecord sr : t.stages) {
+                        if (sr != null && sr.thinking != null && sr.thinking.length() > 1_500) {
+                            sr.thinking = clip(sr.thinking, 1_500);
+                        }
+                    }
                 }
             }
         }

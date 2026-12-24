@@ -140,9 +140,16 @@ public final class SelfHealingSupervisor {
             if (delta == null || delta.isEmpty()) return;
             synchronized (streamPreview) {
                 streamPreview.append(delta);
-                if (streamPreview.length() > 24_000) {
-                    streamPreview.delete(0, 6_000);
+                if (streamPreview.length() > 8_000) {
+                    streamPreview.delete(0, streamPreview.length() - 6_000);
                 }
+            }
+        }
+
+        void clearStreamPreview() {
+            synchronized (streamPreview) {
+                streamPreview.setLength(0);
+                streamPreview.trimToSize();
             }
         }
 
@@ -407,6 +414,7 @@ public final class SelfHealingSupervisor {
                 degradedProviders.remove(currentClient.getProviderType());
                 handle.phase = DeliveryPhase.COMPLETED;
                 handle.latestActivity = "Completed in " + String.format(Locale.US, "%.1fs", lastResponse.latencyMs() / 1000.0);
+                handle.clearStreamPreview();
                 return new SupervisedOutcome(
                         lastResponse,
                         currentClient.getProviderType(),
@@ -422,6 +430,7 @@ public final class SelfHealingSupervisor {
             if (failureClass == FailureClass.USER_CANCELLED) {
                 handle.phase = DeliveryPhase.FAILED;
                 handle.latestActivity = "Cancelled by user";
+                handle.clearStreamPreview();
                 return new SupervisedOutcome(lastResponse, currentClient.getProviderType(), currentClient.getModelId(),
                         attemptsUsed, handle.selfHealed, handle.failedOver, healLog.toString());
             }
@@ -507,6 +516,7 @@ public final class SelfHealingSupervisor {
                     handle.phase = DeliveryPhase.COMPLETED;
                     handle.latestActivity = "Self-healed via " + peer.getProviderType().getShortName()
                             + " (" + String.format(Locale.US, "%.1fs", peerResp.latencyMs() / 1000.0) + ")";
+                    handle.clearStreamPreview();
                     return new SupervisedOutcome(
                             peerResp,
                             peer.getProviderType(),
@@ -524,6 +534,7 @@ public final class SelfHealingSupervisor {
         handle.phase = DeliveryPhase.FAILED;
         String finalErr = lastResponse != null ? summarizeShortReason(lastResponse.errorMessage()) : "Request failed";
         handle.latestActivity = "Failed: " + finalErr;
+        handle.clearStreamPreview();
         if (lastResponse == null) {
             lastResponse = ModelResponse.error(currentClient.getProviderType(), currentClient.getModelId(), finalErr, 0);
         }

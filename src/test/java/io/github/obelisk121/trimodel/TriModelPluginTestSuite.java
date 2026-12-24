@@ -106,6 +106,7 @@ public final class TriModelPluginTestSuite {
         runTest("Claude stream-json Live Progress, Git Worktree Isolation & File Explorer GUI (Light & Dark)", TriModelPluginTestSuite::testClaudeStreamJsonProgressAndGitWorktreeExplorer);
         runTest("Request Delivery/ACK, Startup-Stall Watchdog, Self-Healing Supervisor & Persistent Chat History", TriModelPluginTestSuite::testPersistentChatHistoryStallWatchdogAndSelfHealingFailover);
         runTest("Security & Audit Hardening (#1-#12: CLI isolation, review integrity, truncation, web/HTTP/path guards, test stage & cache cost)", TriModelPluginTestSuite::testSecurityAndAuditHardeningSuite);
+        runTest("Memory & Streaming Performance (ANSI fast-path, NDJSON tool_result filtering, CLI cache tokens, compact history & lazy Swing DOM)", TriModelPluginTestSuite::testMemoryAndStreamingPerformanceOptimizations);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -3569,7 +3570,7 @@ public final class TriModelPluginTestSuite {
 
             double cachedCost = ModelCostEstimator.estimateResponseCostUsd(cachedResp);
             ModelResponse uncachedEquivalent = ModelResponse.ok(
-                    ModelProviderType.CLAUDE, "claude-sonnet-5-6", "ok", "", 4500L, 0L, 200L, 12L);
+                    ModelProviderType.CLAUDE, "claude-sonnet-5-6", "ok", "", 4500L, 200L, 0L, 12L);
             double uncachedCost = ModelCostEstimator.estimateResponseCostUsd(uncachedEquivalent);
             assertTrue(cachedCost < uncachedCost * 0.45,
                     "Cached Sonnet 5.6 read tokens reduce estimated cost substantially (" + cachedCost + " vs " + uncachedCost + ")");
@@ -3607,6 +3608,127 @@ public final class TriModelPluginTestSuite {
             assertEquals(0, stage2Calls.get(), "Spending limit halted Stage 2 Coder after Stage 1 exceeded $0.01 cap");
             assertTrue(cappedRes.hasErrors() && cappedRes.errorSummary().contains("Run spending limit"),
                     "Budget-capped result reports clear spending-limit message: " + cappedRes.errorSummary());
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testMemoryAndStreamingPerformanceOptimizations() throws Exception {
+        // 1. Zero-allocation stripAnsiAndControl fast-path when no ESC character is present
+        String cleanJsonLine = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}";
+        assertTrue(cleanJsonLine == CliModelClient.stripAnsiAndControl(cleanJsonLine),
+                "stripAnsiAndControl returns exact same String reference without regex allocation when no ESC is present");
+        assertEquals("ok", CliModelClient.stripAnsiAndControl("\u001B[32mok\u001B[0m"),
+                "stripAnsiAndControl still strips real ANSI escape sequences");
+
+        // 2. Claude stream-json cachedInputTokens accounting + multi-MB tool_result / stream_event filtering
+        Path tempRoot = Files.createTempDirectory("trimodel-mem-opt-");
+        try {
+            String pyBin = CliModelClient.resolveExecutable("python3");
+            if (pyBin != null) {
+                Path fakeClaude = tempRoot.resolve("claude");
+                String script = "#!" + pyBin + "\n"
+                        + "import sys\n"
+                        + "if '--help' in sys.argv:\n"
+                        + "    print('Usage: claude [options] --output-format --model --setting-sources --settings --include-partial-messages')\n"
+                        + "    sys.exit(0)\n"
+                        + "_ = sys.stdin.read()\n"
+                        + "sys.stdout.write('{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-5-6\"}\\n')\n"
+                        + "big_dump = 'X' * 120000\n"
+                        + "for i in range(15):\n"
+                        + "    sys.stdout.write('{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"' + big_dump + '\"}]}}\\n')\n"
+                        + "for i in range(1200):\n"
+                        + "    sys.stdout.write('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ab\"}}}\\n')\n"
+                        + "sys.stdout.write('{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Optimized audit complete.\"}],\"usage\":{\"input_tokens\":40000,\"cache_read_input_tokens\":1850000,\"output_tokens\":12000}}}\\n')\n"
+                        + "sys.stdout.write('{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Optimized audit complete.\",\"usage\":{\"input_tokens\":40000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1850000,\"output_tokens\":12000}}\\n')\n"
+                        + "sys.stdout.flush()\n";
+                Files.writeString(fakeClaude, script, StandardCharsets.UTF_8);
+                fakeClaude.toFile().setExecutable(true);
+
+                List<ModelProgressEvent> events = java.util.Collections.synchronizedList(new ArrayList<>());
+                CliModelClient cli = new CliModelClient(
+                        ModelProviderType.CLAUDE,
+                        fakeClaude.toString(),
+                        "-p",
+                        "claude-sonnet-5-6",
+                        "cli:claude"
+                );
+                ModelResponse resp = cli.generate(new ModelRequest(
+                        "System", "Audit repo", List.of(), 4096, 30,
+                        tempRoot.toString(), List.of(tempRoot.toString()), false, events::add
+                ), () -> false);
+
+                assertTrue(resp.success(), "Filtered 2MB+ NDJSON claude stream succeeded: " + resp.errorMessage());
+                assertEquals("Optimized audit complete.", resp.content(), "Extracted final result cleanly");
+                assertEquals(1_890_000L, resp.inputTokens(), "Total input tokens = uncached + cached");
+                assertEquals(1_850_000L, resp.cachedInputTokens(),
+                        "CliModelClient preserves 1.85M cache_read_input_tokens on ModelResponse");
+                double estimatedUsd = ModelCostEstimator.estimateResponseCostUsd(resp);
+                assertTrue(estimatedUsd < 0.65,
+                        "1.85M cached tokens priced at 5% cached rate (<$0.65 instead of ~$5.85): $" + estimatedUsd);
+            }
+
+            // 3. SelfHealingSupervisor releases StageFlightHandle.streamPreview buffer immediately on stage completion
+            Map<ModelProviderType, ModelClient> supClients = new EnumMap<>(ModelProviderType.class);
+            supClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "stub-claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    if (request.progressListener() != null) {
+                        request.progressListener().accept(ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.WRITING_OUTPUT, "Streaming", "", "chunk-".repeat(900), 5400L));
+                    }
+                    return ModelResponse.ok(ModelProviderType.CLAUDE, "stub-claude", "Done", "", 100, 50, 10);
+                }
+            });
+            SelfHealingSupervisor sup = new SelfHealingSupervisor(supClients, 1, 0L);
+            sup.executeSupervised("s1", "Stage 1", supClients.get(ModelProviderType.CLAUDE),
+                    ModelRequest.simple("", "Hi"), false, OrchestrationListener.NO_OP, null, () -> false);
+            List<SelfHealingSupervisor.StageFlightSnapshot> snaps = sup.snapshotAllStages();
+            assertEquals(1, snaps.size(), "One flight snapshot recorded");
+            assertTrue(snaps.get(0).isFinished() && snaps.get(0).streamPreview().isEmpty(),
+                    "Completed StageFlightHandle released streamPreview buffer immediately");
+
+            // 4. SessionHistoryStore compact streaming JSON & deduplicated providerMarkdown
+            Path histFile = tempRoot.resolve("compact-history.json");
+            SessionHistoryStore store = new SessionHistoryStore(histFile);
+            String tid = store.beginInProgressTurn("Audit memory", OrchestrationMode.DEEP_ANALYSIS, tempRoot.toString());
+            io.github.obelisk121.trimodel.model.StageResult sr = new io.github.obelisk121.trimodel.model.StageResult(
+                    "audit-1", "Audit Lens 1", "Correctness", ModelProviderType.CLAUDE, "claude-sonnet-5-6",
+                    io.github.obelisk121.trimodel.model.StageResult.Status.COMPLETED,
+                    ModelResponse.ok(ModelProviderType.CLAUDE, "claude-sonnet-5-6", "Lens 1 findings", "Thought", 200, 150, 80, 20),
+                    "APPROVE"
+            );
+            OrchestrationResult res = new OrchestrationResult(
+                    OrchestrationMode.DEEP_ANALYSIS, "Audit memory", List.of(sr),
+                    "Final synthesis report", List.of(), 20L, 200L, 150L, 80L, 0.0015, false, ""
+            );
+            store.finalizeTurn(tid, res, Map.of(ModelProviderType.CLAUDE, "Lens 1 findings"), List.of());
+
+            String rawJson = Files.readString(histFile, StandardCharsets.UTF_8);
+            assertTrue(!rawJson.contains("\n  \"sessions\""),
+                    "SessionHistoryStore writes compact single-line JSON without pretty-print bloat");
+            SessionHistoryStore reloaded = new SessionHistoryStore(histFile);
+            SessionHistoryStore.SavedTurn savedTurn = reloaded.getOrCreateActiveSession(tempRoot.toString()).turns.get(0);
+            assertTrue(savedTurn.providerMarkdown.isEmpty(),
+                    "SavedTurn deduplicates providerMarkdown when stages list already holds stage outputs");
+            assertEquals(1, savedTurn.toStageResults().size(), "Reloaded turn preserves full StageResult list");
         } finally {
             try (var walk = Files.walk(tempRoot)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {

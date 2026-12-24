@@ -90,6 +90,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -216,6 +217,9 @@ public final class TriModelDesktopFrame extends JFrame {
     private volatile OrchestrationEngine activeEngine = null;
     private volatile String activeHistoryTurnId = null;
     private volatile long lastProgressUiRefreshMs = 0L;
+    private boolean finalHtmlDirty = false;
+    private boolean timelineHtmlDirty = false;
+    private final Set<ModelProviderType> dirtyProviderHtmlTabs = EnumSet.noneOf(ModelProviderType.class);
     private final Timer elapsedTimer;
     private final Timer draftSaveTimer;
 
@@ -1110,6 +1114,7 @@ public final class TriModelDesktopFrame extends JFrame {
         outputTabs.addChangeListener(e -> {
             boolean onCoderTab = outputTabs.getSelectedIndex() == CODER_LIVE_TAB_INDEX;
             approveOutputHeaderBtn.setVisible(!onCoderTab);
+            flushSelectedMarkdownTabHtml();
         });
         pane.add(outputTabs, BorderLayout.CENTER);
         return pane;
@@ -2064,24 +2069,22 @@ public final class TriModelDesktopFrame extends JFrame {
             case CONNECTED, DELIVERED, ACKNOWLEDGED, SELF_HEALING, FAILOVER, READING_FILE, EDITING_FILE, SEARCHING -> true;
             default -> false;
         };
+        boolean urgent = event.kind() == ModelProgressEvent.Kind.SELF_HEALING
+                || event.kind() == ModelProgressEvent.Kind.FAILOVER;
+        if (milestone && !event.message().isBlank()) {
+            String provShort = provider != null ? provider.getShortName() : "Model";
+            activeBannerBase = stageName + " (" + provShort + ") — " + event.message();
+        }
         long now = System.currentTimeMillis();
-        if (!milestone && (now - lastProgressUiRefreshMs) < 240L) {
+        if (!urgent && (now - lastProgressUiRefreshMs) < 420L) {
             return;
         }
         lastProgressUiRefreshMs = now;
         SwingUtilities.invokeLater(() -> {
             if (!isRunning) return;
-            if (milestone && !event.message().isBlank()) {
-                String provShort = provider != null ? provider.getShortName() : "Model";
-                activeBannerBase = stageName + " (" + provShort + ") — " + event.message();
-                if (pendingGateFuture == null) {
-                    statusLabel.setForeground(
-                            (event.kind() == ModelProgressEvent.Kind.SELF_HEALING || event.kind() == ModelProgressEvent.Kind.FAILOVER)
-                                    ? theme.statusWarn
-                                    : theme.textSecondary
-                    );
-                    statusLabel.setText(activeBannerBase);
-                }
+            if (milestone && pendingGateFuture == null) {
+                statusLabel.setForeground(urgent ? theme.statusWarn : theme.textSecondary);
+                statusLabel.setText(activeBannerBase);
             }
             refreshFlightDeckNow(engine);
             renderLiveTimelineHtml();
@@ -2256,6 +2259,15 @@ public final class TriModelDesktopFrame extends JFrame {
         if (!completedMd.isBlank() || !isRunning) {
             lastProviderMarkdown.put(provider, completedMd);
         }
+        int providerTabIdx = 2 + provider.ordinal();
+        if (outputTabs != null && outputTabs.getSelectedIndex() != providerTabIdx) {
+            dirtyProviderHtmlTabs.add(provider);
+            if (!isRunning) {
+                releaseEditorPaneDomIfLarge(providerOutputPanes.get(provider));
+            }
+            return;
+        }
+        dirtyProviderHtmlTabs.remove(provider);
         String displayMd = completedMd;
         if (liveRunningSb.length() > 0) {
             displayMd = displayMd.isBlank()
@@ -2275,6 +2287,18 @@ public final class TriModelDesktopFrame extends JFrame {
     }
 
     private void renderLiveTimelineHtml() {
+        if (outputTabs != null && outputTabs.getSelectedIndex() != 1) {
+            timelineHtmlDirty = true;
+            if (!isRunning) {
+                releaseEditorPaneDomIfLarge(timelinePane);
+            }
+            return;
+        }
+        timelineHtmlDirty = false;
+        renderTimelineHtmlNow();
+    }
+
+    private void renderTimelineHtmlNow() {
         if (liveStages.isEmpty() && liveNotes.isEmpty()) {
             timelinePane.setText(DesktopMarkdownRenderer.toHtmlDocument(
                     "### Stage Timeline\n\nLive request delivery, first-byte ACKs, heartbeats, self-healing events, reasoning traces, and verdicts stream here in real time.",
@@ -2389,6 +2413,7 @@ public final class TriModelDesktopFrame extends JFrame {
         setHistoryControlsEnabled(true);
 
         OrchestrationEngine finishedEngine = activeEngine;
+        this.activeEngine = null;
         if (finishedEngine != null && finishedEngine.getActiveSupervisor() != null) {
             flightDeckPanel.updateSnapshots(finishedEngine.getActiveSupervisor().snapshotAllStages(), false);
         }
@@ -2433,8 +2458,8 @@ public final class TriModelDesktopFrame extends JFrame {
 
         if (!result.finalOutput().isBlank()) {
             lastFinalMarkdown = result.finalOutput();
-            finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(lastFinalMarkdown, theme));
-            finalOutputPane.setCaretPosition(0);
+            finalHtmlDirty = true;
+            flushSelectedMarkdownTabHtml();
         }
 
         changeListModel.clear();
@@ -2837,18 +2862,61 @@ public final class TriModelDesktopFrame extends JFrame {
     }
 
     private void rerenderAllMarkdownPanes() {
-        if (lastFinalMarkdown.isBlank()) {
-            finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(welcomeMarkdown(), theme));
-        } else {
-            finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(lastFinalMarkdown, theme));
-        }
-        finalOutputPane.setCaretPosition(0);
-        renderLiveTimelineHtml();
+        finalHtmlDirty = true;
+        timelineHtmlDirty = true;
+        dirtyProviderHtmlTabs.addAll(EnumSet.allOf(ModelProviderType.class));
+
+        int sel = outputTabs == null ? 0 : outputTabs.getSelectedIndex();
+        if (sel != 0) releaseEditorPaneDomIfLarge(finalOutputPane);
+        if (sel != 1) releaseEditorPaneDomIfLarge(timelinePane);
         for (ModelProviderType p : ModelProviderType.values()) {
-            String md = lastProviderMarkdown.getOrDefault(p,
-                    "### " + p.getFullName() + "\n\nResponses from " + p.getShortName() + " will appear here.");
-            providerOutputPanes.get(p).setText(DesktopMarkdownRenderer.toHtmlDocument(md, theme));
-            providerOutputPanes.get(p).setCaretPosition(0);
+            if (sel != (2 + p.ordinal())) {
+                releaseEditorPaneDomIfLarge(providerOutputPanes.get(p));
+            }
+        }
+        flushSelectedMarkdownTabHtml();
+    }
+
+    private void flushSelectedMarkdownTabHtml() {
+        if (outputTabs == null) return;
+        int sel = outputTabs.getSelectedIndex();
+        if (sel == 0 && finalHtmlDirty) {
+            finalHtmlDirty = false;
+            String md = lastFinalMarkdown == null || lastFinalMarkdown.isBlank()
+                    ? welcomeMarkdown()
+                    : lastFinalMarkdown;
+            finalOutputPane.setText(DesktopMarkdownRenderer.toHtmlDocument(md, theme));
+            finalOutputPane.setCaretPosition(0);
+        } else if (sel == 1 && timelineHtmlDirty) {
+            timelineHtmlDirty = false;
+            renderTimelineHtmlNow();
+        } else if (sel >= 2 && sel < 2 + ModelProviderType.values().length) {
+            ModelProviderType p = ModelProviderType.values()[sel - 2];
+            if (dirtyProviderHtmlTabs.remove(p)) {
+                if (isRunning) {
+                    updateLiveProviderPane(p);
+                } else {
+                    String md = lastProviderMarkdown.get(p);
+                    if (md == null || md.isBlank()) {
+                        md = "### " + p.getFullName() + "\n\nResponses from " + p.getShortName() + " will appear here.";
+                    }
+                    JEditorPane pane = providerOutputPanes.get(p);
+                    if (pane != null) {
+                        pane.setText(DesktopMarkdownRenderer.toHtmlDocument(md, theme));
+                        pane.setCaretPosition(0);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void releaseEditorPaneDomIfLarge(JEditorPane pane) {
+        if (pane == null) return;
+        try {
+            if (pane.getDocument() != null && pane.getDocument().getLength() > 2_048) {
+                pane.setDocument(pane.getEditorKit().createDefaultDocument());
+            }
+        } catch (Exception ignored) {
         }
     }
 

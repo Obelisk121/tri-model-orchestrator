@@ -259,6 +259,8 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
     private final Set<String> liveFilesEdited = new LinkedHashSet<>();
     private long liveStreamChars = 0L;
     private String lastLoggedMilestone = "";
+    private final StringBuilder pendingStreamBuf = new StringBuilder();
+    private final AtomicBoolean streamFlushScheduled = new AtomicBoolean(false);
 
     // Callbacks wired by TriModelDesktopFrame
     private Consumer<String> onApproveTriggered = notes -> {};
@@ -1473,9 +1475,31 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
     public void onCoderProgressEvent(ModelProgressEvent event) {
         if (event == null) return;
         if (!SwingUtilities.isEventDispatchThread()) {
+            boolean pureStreamOrHeartbeat = event.filePath().isEmpty()
+                    && (event.kind() == ModelProgressEvent.Kind.WRITING_OUTPUT
+                    || event.kind() == ModelProgressEvent.Kind.HEARTBEAT);
+            if (pureStreamOrHeartbeat) {
+                synchronized (pendingStreamBuf) {
+                    if (!event.streamDelta().isEmpty()) {
+                        pendingStreamBuf.append(event.streamDelta());
+                        if (pendingStreamBuf.length() > 48_000) {
+                            pendingStreamBuf.delete(0, pendingStreamBuf.length() - 32_000);
+                        }
+                    }
+                    if (event.charsReceived() > 0) {
+                        liveStreamChars = Math.max(liveStreamChars, event.charsReceived());
+                    }
+                }
+                if (streamFlushScheduled.compareAndSet(false, true)) {
+                    SwingUtilities.invokeLater(this::flushPendingStreamOnEdt);
+                }
+                return;
+            }
             SwingUtilities.invokeLater(() -> onCoderProgressEvent(event));
             return;
         }
+
+        flushPendingStreamOnEdt();
 
         if (event.charsReceived() > 0) {
             liveStreamChars = Math.max(liveStreamChars, event.charsReceived());
@@ -1536,17 +1560,40 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
         }
 
         if (!event.streamDelta().isEmpty()) {
-            liveStreamArea.append(event.streamDelta());
-            if (liveStreamArea.getDocument().getLength() > 160_000) {
-                try {
-                    liveStreamArea.getDocument().remove(0, 40_000);
-                } catch (Exception ignored) {
-                }
-            }
-            liveStreamArea.setCaretPosition(liveStreamArea.getDocument().getLength());
+            appendBoundedStreamText(event.streamDelta());
         }
 
         updateLiveMetricsText();
+    }
+
+    private void flushPendingStreamOnEdt() {
+        streamFlushScheduled.set(false);
+        String chunk;
+        synchronized (pendingStreamBuf) {
+            if (pendingStreamBuf.length() == 0) {
+                updateLiveMetricsText();
+                return;
+            }
+            chunk = pendingStreamBuf.toString();
+            pendingStreamBuf.setLength(0);
+            if (pendingStreamBuf.capacity() > 16_384) {
+                pendingStreamBuf.trimToSize();
+            }
+        }
+        appendBoundedStreamText(chunk);
+        updateLiveMetricsText();
+    }
+
+    private void appendBoundedStreamText(String text) {
+        if (text == null || text.isEmpty()) return;
+        liveStreamArea.append(text);
+        if (liveStreamArea.getDocument().getLength() > 48_000) {
+            try {
+                liveStreamArea.getDocument().remove(0, 16_000);
+            } catch (Exception ignored) {
+            }
+        }
+        liveStreamArea.setCaretPosition(liveStreamArea.getDocument().getLength());
     }
 
     public void appendCoderStageNote(String message) {
@@ -1809,6 +1856,12 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
     public void appendLog(String msg) {
         String ts = LocalTime.now().format(TIME_FMT);
         activityLogArea.append(ts + "  " + msg + "\n");
+        if (activityLogArea.getDocument().getLength() > 24_000) {
+            try {
+                activityLogArea.getDocument().remove(0, 8_000);
+            } catch (Exception ignored) {
+            }
+        }
         activityLogArea.setCaretPosition(activityLogArea.getDocument().getLength());
     }
 

@@ -108,16 +108,24 @@ public final class CliModelClient implements ModelClient {
             String content,
             String thinking,
             long inputTokens,
+            long cachedInputTokens,
             long outputTokens,
             String errorMessage
     ) {
         public ParsedCliOutput {
             content = content == null ? "" : content;
             thinking = thinking == null ? "" : thinking;
+            inputTokens = Math.max(0L, inputTokens);
+            cachedInputTokens = Math.max(0L, Math.min(inputTokens, cachedInputTokens));
+            outputTokens = Math.max(0L, outputTokens);
+        }
+
+        public ParsedCliOutput(String content, String thinking, long inputTokens, long outputTokens, String errorMessage) {
+            this(content, thinking, inputTokens, 0L, outputTokens, errorMessage);
         }
 
         public ParsedCliOutput(String content, long inputTokens, long outputTokens, String errorMessage) {
-            this(content, "", inputTokens, outputTokens, errorMessage);
+            this(content, "", inputTokens, 0L, outputTokens, errorMessage);
         }
     }
 
@@ -265,6 +273,9 @@ public final class CliModelClient implements ModelClient {
             }
         };
 
+        boolean filterClaudeNdjsonNoise = "claude".equals(canonicalExe)
+                && "stream-json".equalsIgnoreCase(getFlagValue(parsedArgs, "--output-format"));
+
         Thread outThread = startReaderThread(
                 process.getInputStream(),
                 stdout,
@@ -275,7 +286,8 @@ public final class CliModelClient implements ModelClient {
                         : line -> observeCliStreamLine(
                         canonicalExe, line, false, workDirPath, totalCharsReceived.get(),
                         sawPartialStreamEvents, progressListener),
-                progressListener
+                progressListener,
+                filterClaudeNdjsonNoise
         );
         Thread errThread = startReaderThread(
                 process.getErrorStream(),
@@ -287,7 +299,8 @@ public final class CliModelClient implements ModelClient {
                         : line -> observeCliStreamLine(
                         canonicalExe, line, true, workDirPath, totalCharsReceived.get(),
                         sawPartialStreamEvents, progressListener),
-                null
+                null,
+                false
         );
 
         try {
@@ -348,8 +361,12 @@ public final class CliModelClient implements ModelClient {
                 if ((pastBaseDeadline && !recentlyActive) || now > hardCeilingNanos) {
                     destroyProcessTree(process);
                     outThread.join(500);
+                    String capturedSoFar;
+                    synchronized (stdout) {
+                        capturedSoFar = stdout.toString();
+                    }
                     ParsedCliOutput partialParsed = parseCliStdout(
-                            canonicalExe, stripAnsiAndControl(stdout.toString()).trim());
+                            canonicalExe, stripAnsiAndControl(capturedSoFar).trim());
                     String partialOut = partialParsed.content().trim();
                     if (partialOut.length() > 160) {
                         return ModelResponse.ok(
@@ -360,6 +377,7 @@ public final class CliModelClient implements ModelClient {
                                 partialParsed.thinking(),
                                 partialParsed.inputTokens(),
                                 partialParsed.outputTokens(),
+                                partialParsed.cachedInputTokens(),
                                 elapsedMs(startNanos)
                         );
                     }
@@ -375,8 +393,20 @@ public final class CliModelClient implements ModelClient {
             errThread.join(2000);
 
             int exitCode = process.exitValue();
-            String rawOutput = stripAnsiAndControl(stdout.toString()).trim();
-            String errText = stripAnsiAndControl(stderr.toString()).trim();
+            String capturedStdout;
+            synchronized (stdout) {
+                capturedStdout = stdout.toString();
+                stdout.setLength(0);
+                stdout.trimToSize();
+            }
+            String capturedStderr;
+            synchronized (stderr) {
+                capturedStderr = stderr.toString();
+                stderr.setLength(0);
+                stderr.trimToSize();
+            }
+            String rawOutput = stripAnsiAndControl(capturedStdout).trim();
+            String errText = stripAnsiAndControl(capturedStderr).trim();
             ParsedCliOutput parsed = parseCliStdout(canonicalExe, rawOutput);
             String outputText = parsed.content().trim();
 
@@ -410,6 +440,7 @@ public final class CliModelClient implements ModelClient {
                     parsed.thinking(),
                     parsed.inputTokens(),
                     parsed.outputTokens(),
+                    parsed.cachedInputTokens(),
                     elapsedMs(startNanos)
             );
         } catch (InterruptedException e) {
@@ -1473,6 +1504,9 @@ public final class CliModelClient implements ModelClient {
         if (s == null || s.isEmpty()) {
             return "";
         }
+        if (s.indexOf('\u001B') < 0) {
+            return s;
+        }
         return ANSI_ESCAPE_PATTERN.matcher(s).replaceAll("");
     }
 
@@ -1877,11 +1911,11 @@ public final class CliModelClient implements ModelClient {
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target) {
-        return startReaderThread(stream, target, null, null, null, null, null);
+        return startReaderThread(stream, target, null, null, null, null, null, false);
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target, AtomicLong lastActivityNanos) {
-        return startReaderThread(stream, target, lastActivityNanos, null, null, null, null);
+        return startReaderThread(stream, target, lastActivityNanos, null, null, null, null, false);
     }
 
     private static Thread startReaderThread(
@@ -1891,17 +1925,24 @@ public final class CliModelClient implements ModelClient {
             AtomicLong totalCharsCounter,
             Runnable onFirstByteAck,
             Consumer<String> lineObserver,
-            Consumer<ModelProgressEvent> heartbeatListener
+            Consumer<ModelProgressEvent> heartbeatListener,
+            boolean filterClaudeNdjsonNoise
     ) {
         Thread t = new Thread(() -> {
-            StringBuilder lineBuf = lineObserver != null ? new StringBuilder(512) : null;
+            boolean needLines = lineObserver != null || filterClaudeNdjsonNoise;
+            StringBuilder lineBuf = needLines ? new StringBuilder(512) : null;
+            StringBuilder partialStreamTail = filterClaudeNdjsonNoise ? new StringBuilder(1024) : null;
             long lastHeartbeatNanos = 0L;
             boolean notifiedFirstByte = false;
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 char[] buf = new char[4096];
                 int n;
                 while ((n = reader.read(buf)) != -1) {
-                    target.append(buf, 0, n);
+                    if (!filterClaudeNdjsonNoise) {
+                        synchronized (target) {
+                            target.append(buf, 0, n);
+                        }
+                    }
                     long now = System.nanoTime();
                     if (n > 0) {
                         if (lastActivityNanos != null) {
@@ -1927,9 +1968,17 @@ public final class CliModelClient implements ModelClient {
                                 if (lineBuf.length() > 0) {
                                     String completedLine = lineBuf.toString();
                                     lineBuf.setLength(0);
-                                    try {
-                                        lineObserver.accept(completedLine);
-                                    } catch (Throwable ignored) {
+                                    if (lineBuf.capacity() > 32_768) {
+                                        lineBuf.trimToSize();
+                                    }
+                                    if (filterClaudeNdjsonNoise) {
+                                        retainFilteredClaudeStdoutLine(completedLine, target, partialStreamTail);
+                                    }
+                                    if (lineObserver != null) {
+                                        try {
+                                            lineObserver.accept(completedLine);
+                                        } catch (Throwable ignored) {
+                                        }
                                     }
                                 }
                             } else if (lineBuf.length() < 512_000) {
@@ -1939,17 +1988,81 @@ public final class CliModelClient implements ModelClient {
                     }
                 }
                 if (lineBuf != null && lineBuf.length() > 0) {
-                    try {
-                        lineObserver.accept(lineBuf.toString());
-                    } catch (Throwable ignored) {
+                    String trailingLine = lineBuf.toString();
+                    lineBuf.setLength(0);
+                    if (filterClaudeNdjsonNoise) {
+                        retainFilteredClaudeStdoutLine(trailingLine, target, partialStreamTail);
+                    }
+                    if (lineObserver != null) {
+                        try {
+                            lineObserver.accept(trailingLine);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             } catch (IOException ignored) {
+            } finally {
+                if (filterClaudeNdjsonNoise && partialStreamTail != null && partialStreamTail.length() > 0) {
+                    synchronized (target) {
+                        target.append(partialStreamTail);
+                    }
+                    partialStreamTail.setLength(0);
+                    partialStreamTail.trimToSize();
+                }
             }
         }, "TriModel-CLI-Reader");
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    private static void retainFilteredClaudeStdoutLine(
+            String line,
+            StringBuilder target,
+            StringBuilder partialStreamTail
+    ) {
+        if (line == null || line.isEmpty()) {
+            return;
+        }
+        String trimmed = line.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            // 1. Never retain multi-kilobyte "type":"user" tool_result payloads (full file Read dumps)
+            if (isClaudeUserToolResultLine(trimmed)) {
+                return;
+            }
+            // 2. Keep active-turn stream_event delta lines only in a compact rolling fallback buffer
+            //    that is cleared as soon as the completed "assistant" or "result" message arrives.
+            if (isClaudeStreamEventLine(trimmed)) {
+                if (partialStreamTail != null
+                        && (trimmed.contains("\"text_delta\"") || trimmed.contains("\"thinking_delta\""))
+                        && partialStreamTail.length() < 128_000) {
+                    partialStreamTail.append(trimmed).append('\n');
+                }
+                return;
+            }
+            if (partialStreamTail != null && partialStreamTail.length() > 0
+                    && (isClaudeTypeLine(trimmed, "assistant") || isClaudeTypeLine(trimmed, "result"))) {
+                partialStreamTail.setLength(0);
+            }
+        }
+        synchronized (target) {
+            target.append(line).append('\n');
+        }
+    }
+
+    private static boolean isClaudeUserToolResultLine(String trimmedJson) {
+        return isClaudeTypeLine(trimmedJson, "user");
+    }
+
+    private static boolean isClaudeStreamEventLine(String trimmedJson) {
+        return isClaudeTypeLine(trimmedJson, "stream_event");
+    }
+
+    private static boolean isClaudeTypeLine(String trimmedJson, String expectedType) {
+        int limit = Math.min(trimmedJson.length(), 96);
+        String head = trimmedJson.substring(0, limit);
+        return head.contains("\"type\":\"" + expectedType + "\"")
+                || head.contains("\"type\": \"" + expectedType + "\"");
     }
 
     static void sanitizeNonInteractiveCliEnv(Map<String, String> env) {
@@ -2084,6 +2197,17 @@ public final class CliModelClient implements ModelClient {
         }
 
         if (!isStderr && cleaned.startsWith("{") && cleaned.endsWith("}")) {
+            if ("claude".equals(canonicalCli)) {
+                // Fast pre-filter: skip allocating JsonObject trees for huge tool_result dumps and non-delta stream frames
+                if (isClaudeUserToolResultLine(cleaned)) {
+                    return;
+                }
+                if (isClaudeStreamEventLine(cleaned)
+                        && !cleaned.contains("\"text_delta\"")
+                        && !cleaned.contains("\"thinking_delta\"")) {
+                    return;
+                }
+            }
             try {
                 JsonElement el = JsonParser.parseString(cleaned);
                 if (el.isJsonObject()) {
@@ -2442,20 +2566,54 @@ public final class CliModelClient implements ModelClient {
         String resultError = null;
 
         long maxTurnInputTokens = 0L;
+        long maxTurnCachedInputTokens = 0L;
         long sumTurnOutputTokens = 0L;
         long resultInputTokens = 0L;
+        long resultCachedInputTokens = 0L;
         long resultOutputTokens = 0L;
 
-        for (String rawLine : cleaned.split("\\R")) {
-            String line = rawLine.trim();
-            if (line.isEmpty()) continue;
+        int len = cleaned.length();
+        int lineStart = 0;
+        while (lineStart < len) {
+            int lineEnd = lineStart;
+            while (lineEnd < len) {
+                char ch = cleaned.charAt(lineEnd);
+                if (ch == '\n' || ch == '\r') break;
+                lineEnd++;
+            }
+            int nextStart = lineEnd + 1;
+            if (lineEnd < len && cleaned.charAt(lineEnd) == '\r'
+                    && nextStart < len && cleaned.charAt(nextStart) == '\n') {
+                nextStart++;
+            }
+
+            // Trim leading/trailing whitespace on indices before allocating a substring
+            int s = lineStart;
+            int e = lineEnd;
+            while (s < e && cleaned.charAt(s) <= ' ') s++;
+            while (e > s && cleaned.charAt(e - 1) <= ' ') e--;
+            lineStart = nextStart;
+            if (s >= e || cleaned.charAt(e - 1) != '}') {
+                continue;
+            }
+            String line = cleaned.substring(s, e);
             if (!line.startsWith("{")) {
                 int braceIdx = line.indexOf("{\"");
-                if (braceIdx > 0 && line.endsWith("}")) {
+                if (braceIdx > 0) {
                     line = line.substring(braceIdx);
                 }
             }
-            if (!line.startsWith("{") || !line.endsWith("}")) {
+            if (!line.startsWith("{")) {
+                continue;
+            }
+            if (isClaudeUserToolResultLine(line)) {
+                sawClaudeEvent = true;
+                continue;
+            }
+            if (isClaudeStreamEventLine(line)
+                    && !line.contains("\"text_delta\"")
+                    && !line.contains("\"thinking_delta\"")) {
+                sawClaudeEvent = true;
                 continue;
             }
             try {
@@ -2490,7 +2648,11 @@ public final class CliModelClient implements ModelClient {
                     }
                     if (msg.has("usage") && msg.get("usage").isJsonObject()) {
                         JsonObject u = msg.getAsJsonObject("usage");
-                        maxTurnInputTokens = Math.max(maxTurnInputTokens, extractClaudeUsageInputTokens(u));
+                        long turnIn = extractClaudeUsageInputTokens(u);
+                        if (turnIn >= maxTurnInputTokens) {
+                            maxTurnInputTokens = turnIn;
+                            maxTurnCachedInputTokens = Math.max(0L, getJsonLong(u, "cache_read_input_tokens", 0L));
+                        }
                         sumTurnOutputTokens += Math.max(0L, getJsonLong(u, "output_tokens", 0L));
                     }
                 } else if ("stream_event".equals(type) && obj.has("event") && obj.get("event").isJsonObject()) {
@@ -2531,6 +2693,7 @@ public final class CliModelClient implements ModelClient {
                     if (obj.has("usage") && obj.get("usage").isJsonObject()) {
                         JsonObject u = obj.getAsJsonObject("usage");
                         resultInputTokens = extractClaudeUsageInputTokens(u);
+                        resultCachedInputTokens = Math.max(0L, getJsonLong(u, "cache_read_input_tokens", 0L));
                         resultOutputTokens = Math.max(0L, getJsonLong(u, "output_tokens", 0L));
                     }
                 } else if ("error".equals(type)) {
@@ -2566,8 +2729,9 @@ public final class CliModelClient implements ModelClient {
         }
 
         long inTok = resultInputTokens > 0 ? resultInputTokens : maxTurnInputTokens;
+        long cachedTok = resultInputTokens > 0 ? resultCachedInputTokens : maxTurnCachedInputTokens;
         long outTok = resultOutputTokens > 0 ? resultOutputTokens : sumTurnOutputTokens;
-        return new ParsedCliOutput(content, thinking, inTok, outTok, resultError);
+        return new ParsedCliOutput(content, thinking, inTok, cachedTok, outTok, resultError);
     }
 
     private static long extractClaudeUsageInputTokens(JsonObject usage) {

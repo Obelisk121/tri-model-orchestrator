@@ -139,7 +139,7 @@ if [[ -n "$JPACKAGE" ]]; then
     --main-jar "$JAR_NAME" \
     --main-class "io.github.obelisk121.trimodel.app.TriModelStudioApp" \
     --add-modules "java.base,java.desktop,java.net.http,java.logging,jdk.httpserver,jdk.crypto.ec" \
-    --java-options "-Xmx512m" \
+    --java-options "-Xms32m -Xmx256m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:G1PeriodicGCInterval=15000 -XX:G1PeriodicGCSystemLoadThreshold=0.0 -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:MaxMetaspaceSize=96m -XX:CompressedClassSpaceSize=32m -XX:ReservedCodeCacheSize=48m -Xss512k" \
     --dest "$OUT_DIR" \
     ${ICON_ARGS[@]+"${ICON_ARGS[@]}"}
 elif [[ "$UNAME_S" == "Darwin" ]]; then
@@ -243,7 +243,22 @@ if [[ -f "$RES_DIR/TriModel.icns" ]]; then
   ICON_FLAG=("-Xdock:icon=$RES_DIR/TriModel.icns")
 fi
 
-exec "$JAVA_EXEC" -Xmx512m "-Xdock:name=Tri-Model AI Studio" -Dapple.laf.useScreenMenuBar=true ${ICON_FLAG[@]+"${ICON_FLAG[@]}"} -jar "$JAR_FILE" "$@"
+JVM_MEM_FLAGS=(
+  "-Xms32m"
+  "-Xmx256m"
+  "-XX:+UseG1GC"
+  "-XX:+UseStringDeduplication"
+  "-XX:G1PeriodicGCInterval=15000"
+  "-XX:G1PeriodicGCSystemLoadThreshold=0.0"
+  "-XX:MinHeapFreeRatio=10"
+  "-XX:MaxHeapFreeRatio=30"
+  "-XX:MaxMetaspaceSize=96m"
+  "-XX:CompressedClassSpaceSize=32m"
+  "-XX:ReservedCodeCacheSize=48m"
+  "-Xss512k"
+)
+
+exec "$JAVA_EXEC" "${JVM_MEM_FLAGS[@]}" "-Xdock:name=Tri-Model AI Studio" -Dapple.laf.useScreenMenuBar=true ${ICON_FLAG[@]+"${ICON_FLAG[@]}"} -jar "$JAR_FILE" "$@"
 EOF
   chmod +x "$APP_BUNDLE/Contents/MacOS/TriModelAIStudio"
 

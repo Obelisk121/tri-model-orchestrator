@@ -74,7 +74,20 @@ if [[ -z "$JAVA_BIN" ]]; then
   exit 1
 fi
 
-JVM_FLAGS=("-Xmx512m")
+JVM_FLAGS=(
+  "-Xms32m"
+  "-Xmx256m"
+  "-XX:+UseG1GC"
+  "-XX:+UseStringDeduplication"
+  "-XX:G1PeriodicGCInterval=15000"
+  "-XX:G1PeriodicGCSystemLoadThreshold=0.0"
+  "-XX:MinHeapFreeRatio=10"
+  "-XX:MaxHeapFreeRatio=30"
+  "-XX:MaxMetaspaceSize=96m"
+  "-XX:CompressedClassSpaceSize=32m"
+  "-XX:ReservedCodeCacheSize=48m"
+  "-Xss512k"
+)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   JVM_FLAGS+=("-Xdock:name=Tri-Model AI Studio" "-Dapple.laf.useScreenMenuBar=true")
 fi
