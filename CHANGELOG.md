@@ -4,6 +4,18 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added & Fixed
+- **Persistent Disk Chat & Run History (`SessionHistoryStore`, `TriModelDesktopFrame`):**
+  - Automatically persists multi-session conversation threads, unsent draft prompts, in-progress stage checkpoints, `Final Synthesis`, `Timeline`, per-model outputs (`Claude`, `ChatGPT`, `Gemini`), and extracted `Code Changes` to `~/.tri-model-orchestrator/chat-sessions.json` (`0600` permissions) so chat history is never lost on exit, timeout, or restart.
+  - Added a `HISTORY` session switcher (`+ New`, `Delete`, `Cmd/Ctrl + N`) and per-session `RUNS` switcher with 1-click **`↻ Retry`** for interrupted or prior runs.
+- **Request Delivery Verification, First-Byte ACK & Startup-Stall Watchdog (`CliModelClient`):**
+  - Emits real-time `DELIVERED` (payload flushed) and `ACKNOWLEDGED` (first stdout/stderr byte or CLI session init received) progress milestones, sanitizes non-interactive CLI environments (`CLAUDECODE` unset, `CI=1`, `TERM=dumb`, `NO_COLOR=1`), auto-enables `--include-partial-messages` on `claude -p --output-format stream-json --verbose` when supported, raises post-ACK `ACTIVITY_HEARTBEAT_WINDOW_SECONDS` to `240s`, and aborts silent `0`-byte wedged startups via a `55s` startup-ACK watchdog.
+- **Automatic & Manual Self-Healing Request Supervisor (`SelfHealingSupervisor`, `FlightDeckMonitorPanel`):**
+  - Automatically retries transient errors, stalls, and crawl timeouts with a bounded anti-crawl prompt (pre-attaching a compact workspace snapshot inline), maintains a per-run circuit breaker, and fails over failed audit/review/chair stages to a verified healthy peer model (`Gemini` / `ChatGPT`).
+  - Added the live **`FlightDeckMonitorPanel`** above the output tabs (`▸ SENDING` → `✓ DELIVERED` → `● ACKED` → `● ACTIVE` / `↻ HEALING` / `⇄ FAILOVER` → `✓ DONE`, `KB`, `hb Xs ago`, and per-stage **`↻ Self-Heal`** button) plus real-time partial output streaming inside `Timeline` and per-provider tabs.
+
 ## [1.6.3] - 2026-11-30
 
 ### Fixed

@@ -1,6 +1,7 @@
 package io.github.obelisk121.trimodel.app.desktop;
 
 import io.github.obelisk121.trimodel.app.GitWorktreeService;
+import io.github.obelisk121.trimodel.app.SessionHistoryStore;
 import io.github.obelisk121.trimodel.app.SshMountService;
 import io.github.obelisk121.trimodel.app.StudioConfigStore;
 import io.github.obelisk121.trimodel.app.StudioWorkspaceService;
@@ -9,6 +10,7 @@ import io.github.obelisk121.trimodel.model.AgentSkillConfig;
 import io.github.obelisk121.trimodel.model.ChatMessage;
 import io.github.obelisk121.trimodel.model.ConnectionMode;
 import io.github.obelisk121.trimodel.model.ContextAttachment;
+import io.github.obelisk121.trimodel.model.ModelProgressEvent;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.OrchestrationListener;
 import io.github.obelisk121.trimodel.model.OrchestrationMode;
@@ -17,6 +19,7 @@ import io.github.obelisk121.trimodel.model.ProposedFileChange;
 import io.github.obelisk121.trimodel.model.RoleAssignment;
 import io.github.obelisk121.trimodel.model.StageResult;
 import io.github.obelisk121.trimodel.orchestration.OrchestrationEngine;
+import io.github.obelisk121.trimodel.orchestration.SelfHealingSupervisor;
 import io.github.obelisk121.trimodel.provider.CliModelClient;
 import io.github.obelisk121.trimodel.provider.EnvironmentAutoDetector;
 import io.github.obelisk121.trimodel.provider.ModelClient;
@@ -25,6 +28,7 @@ import io.github.obelisk121.trimodel.settings.ProviderConfig;
 
 import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
+import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.Icon;
@@ -54,6 +58,8 @@ import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import java.awt.BorderLayout;
@@ -78,9 +84,13 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -100,11 +110,14 @@ public final class TriModelDesktopFrame extends JFrame {
 
     private static final int MAX_CONVERSATION_TURNS = 16;
     public static final int CODER_LIVE_TAB_INDEX = 6;
+    private static final DateTimeFormatter TURN_TIME_FMT =
+            DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final StudioConfigStore configStore;
     private final StudioWorkspaceService workspaceService;
     private final SshMountService sshMountService;
     private final GitWorktreeService gitWorktreeService;
+    private final SessionHistoryStore historyStore;
     private final Supplier<Map<ModelProviderType, ModelClient>> customClientSupplier;
 
     private DesktopTheme theme = DesktopTheme.DARK;
@@ -133,6 +146,16 @@ public final class TriModelDesktopFrame extends JFrame {
     private JPanel reviewerRoleChip;
     private JPanel chairRoleChip;
 
+    // Persistent Session & Saved-Run Switcher (Left Composer)
+    private final DefaultComboBoxModel<SessionHistoryStore.SavedSession> sessionComboModel = new DefaultComboBoxModel<>();
+    private final JComboBox<SessionHistoryStore.SavedSession> sessionCombo = new JComboBox<>(sessionComboModel);
+    private final DefaultComboBoxModel<SessionHistoryStore.SavedTurn> turnComboModel = new DefaultComboBoxModel<>();
+    private final JComboBox<SessionHistoryStore.SavedTurn> turnCombo = new JComboBox<>(turnComboModel);
+    private JPanel turnHistoryRow;
+    private JButton newSessionBtn;
+    private JButton deleteSessionBtn;
+    private JButton retryRunBtn;
+
     // Left Composer
     private final JTextArea promptArea = new JTextArea(8, 34);
     private final JCheckBox authorizeWorkspaceCheck = new JCheckBox("Authorize Workspace Folder", true);
@@ -142,11 +165,12 @@ public final class TriModelDesktopFrame extends JFrame {
     private JButton runBtn;
     private JButton stopBtn;
 
-    // Right Output, Approval Gate & Live Coder Visualizer
+    // Right Output, Flight-Deck Monitor, Approval Gate & Live Coder Visualizer
     private final JProgressBar runProgressBar = new JProgressBar();
     private final JLabel statusLabel = new JLabel("Ready — click Claude, ChatGPT, or Gemini above to sign in or add an API key.");
     private final JLabel telemetryLabel = new JLabel("");
     private JButton approveOutputHeaderBtn;
+    private final FlightDeckMonitorPanel flightDeckPanel;
     private JPanel midRunApprovalBanner;
     private JLabel midRunApprovalLabel;
     private JTextField midRunApprovalNotesField;
@@ -189,7 +213,11 @@ public final class TriModelDesktopFrame extends JFrame {
     private volatile boolean midPipelineApprovedInThisRun = false;
     private volatile long runStartMillis = 0L;
     private volatile String activeBannerBase = "";
+    private volatile OrchestrationEngine activeEngine = null;
+    private volatile String activeHistoryTurnId = null;
+    private volatile long lastProgressUiRefreshMs = 0L;
     private final Timer elapsedTimer;
+    private final Timer draftSaveTimer;
 
     private record ProposedChangeEntry(ProposedFileChange change, StudioWorkspaceService.FileDiffResult diff) {
     }
@@ -238,8 +266,32 @@ public final class TriModelDesktopFrame extends JFrame {
         this.gitWorktreeService = gitWorktreeService != null
                 ? gitWorktreeService
                 : new GitWorktreeService(configStore.getWorktreesDirectory());
+        this.historyStore = new SessionHistoryStore(configStore.getHistoryFile());
+        this.historyStore.markStaleRunningTurnsInterrupted();
         this.customClientSupplier = customClientSupplier;
         this.previousLocalWorkspaceRoot = configStore.getWorkspaceRoot();
+
+        this.flightDeckPanel = new FlightDeckMonitorPanel(this.theme);
+        this.flightDeckPanel.setOnManualHealStage(this::triggerManualStageHeal);
+
+        this.draftSaveTimer = new Timer(400, e -> saveCurrentDraftToHistory());
+        this.draftSaveTimer.setRepeats(false);
+        this.promptArea.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                scheduleDraftAutosave();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                scheduleDraftAutosave();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                scheduleDraftAutosave();
+            }
+        });
 
         this.coderVisualizerPanel = new CoderExecutionVisualizerPanel(
                 this.theme,
@@ -271,20 +323,35 @@ public final class TriModelDesktopFrame extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
+                flushDraftAutosaveNow();
                 TriModelDesktopFrame.this.sshMountService.close();
             }
         });
         setIconImages(DesktopTheme.createAppIconImages());
         this.theme.applyToUIManager();
 
-        this.elapsedTimer = new Timer(1000, e -> {
-            if (isRunning && !activeBannerBase.isBlank() && pendingGateFuture == null) {
-                long secs = Math.max(1L, (System.currentTimeMillis() - runStartMillis) / 1000L);
-                statusLabel.setText(activeBannerBase + " (" + secs + "s elapsed)");
+        this.elapsedTimer = new Timer(650, e -> {
+            if (isRunning) {
+                if (!activeBannerBase.isBlank() && pendingGateFuture == null) {
+                    long secs = Math.max(1L, (System.currentTimeMillis() - runStartMillis) / 1000L);
+                    statusLabel.setText(activeBannerBase + " (" + secs + "s elapsed)");
+                }
+                OrchestrationEngine eng = activeEngine;
+                if (eng != null && eng.getActiveSupervisor() != null) {
+                    List<SelfHealingSupervisor.StageFlightSnapshot> snaps = eng.getActiveSupervisor().snapshotAllStages();
+                    flightDeckPanel.updateSnapshots(snaps, true);
+                    renderLiveTimelineHtml();
+                    for (SelfHealingSupervisor.StageFlightSnapshot snap : snaps) {
+                        if (!snap.isFinished() && snap.activeProvider() != null) {
+                            updateLiveProviderPane(snap.activeProvider());
+                        }
+                    }
+                }
             }
         });
 
         rebuildUiForCurrentTheme();
+        restoreActiveSessionFromDisk();
         this.coderVisualizerPanel.syncMainWorkspaceRoot(configStore.getWorkspaceRoot());
         setContentPane(rootContent);
         setJMenuBar(buildNativeMenuBar());
@@ -297,6 +364,7 @@ public final class TriModelDesktopFrame extends JFrame {
 
     @Override
     public void dispose() {
+        flushDraftAutosaveNow();
         elapsedTimer.stop();
         coderVisualizerPanel.disposeTimers();
         super.dispose();
@@ -308,6 +376,7 @@ public final class TriModelDesktopFrame extends JFrame {
         int prevChangeIdx = changeList.getSelectedIndex();
 
         theme.applyToUIManager();
+        flightDeckPanel.setTheme(theme);
         coderVisualizerPanel.setTheme(theme);
         rootContent.removeAll();
         rootContent.setBackground(theme.bgApp);
@@ -331,12 +400,24 @@ public final class TriModelDesktopFrame extends JFrame {
         rootContent.add(split, BorderLayout.CENTER);
 
         setJMenuBar(buildNativeMenuBar());
-        promptArea.setText(savedPrompt);
+        boolean prevUpdating = updatingControls;
+        updatingControls = true;
+        try {
+            promptArea.setText(savedPrompt);
+        } finally {
+            updatingControls = prevUpdating;
+        }
 
         loadConfigIntoControls();
+        refreshHistoryCombos();
         refreshHeaderBadges();
         renderAttachmentChips();
         rerenderAllMarkdownPanes();
+
+        OrchestrationEngine eng = activeEngine;
+        if (eng != null && eng.getActiveSupervisor() != null) {
+            flightDeckPanel.updateSnapshots(eng.getActiveSupervisor().snapshotAllStages(), isRunning);
+        }
 
         outputTabs.setTitleAt(1, " Timeline (" + liveStages.size() + ") ");
         outputTabs.setTitleAt(5, " Code Changes (" + changeListModel.size() + ") ");
@@ -382,7 +463,11 @@ public final class TriModelDesktopFrame extends JFrame {
         JMenuItem snippetItem = new JMenuItem("Attach Code Snippet...");
         snippetItem.addActionListener(e -> openPasteSnippetDialog());
 
-        JMenuItem clearSessionItem = new JMenuItem("Clear Conversation History");
+        JMenuItem newSessionItem = new JMenuItem("New Chat Session");
+        newSessionItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_N, shortcutMask));
+        newSessionItem.addActionListener(e -> startNewChatSession());
+
+        JMenuItem clearSessionItem = new JMenuItem("Clear Current Session History");
         clearSessionItem.addActionListener(e -> clearSessionHistory());
 
         fileMenu.add(openWsItem);
@@ -393,6 +478,7 @@ public final class TriModelDesktopFrame extends JFrame {
         fileMenu.add(attachItem);
         fileMenu.add(snippetItem);
         fileMenu.addSeparator();
+        fileMenu.add(newSessionItem);
         fileMenu.add(clearSessionItem);
 
         JMenu orchMenu = new JMenu("Orchestrate");
@@ -664,12 +750,106 @@ public final class TriModelDesktopFrame extends JFrame {
         };
     }
 
+    private JPanel buildSessionHistorySection() {
+        JPanel section = new JPanel(new BorderLayout(0, 5));
+        section.setBackground(theme.bgElevated);
+        section.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, theme.borderSubtle),
+                BorderFactory.createEmptyBorder(7, 12, 7, 12)
+        ));
+
+        for (JComboBox<?> cb : List.of(sessionCombo, turnCombo)) {
+            cb.updateUI();
+            cb.setBackground(theme.bgInput);
+            cb.setForeground(theme.textPrimary);
+            cb.setFont(theme.fontSmall);
+            cb.setMinimumSize(new Dimension(60, 24));
+            for (var al : cb.getActionListeners()) {
+                cb.removeActionListener(al);
+            }
+        }
+
+        sessionCombo.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object val, int idx, boolean sel, boolean foc) {
+                JLabel l = (JLabel) super.getListCellRendererComponent(list, val, idx, sel, foc);
+                if (val instanceof SessionHistoryStore.SavedSession s) {
+                    l.setText(s.displayLabel());
+                    l.setToolTipText(s.title + (s.workspaceRoot.isBlank() ? "" : " — " + s.workspaceRoot));
+                }
+                return l;
+            }
+        });
+        sessionCombo.addActionListener(e -> {
+            if (updatingControls || isRunning) return;
+            Object sel = sessionCombo.getSelectedItem();
+            if (sel instanceof SessionHistoryStore.SavedSession s) {
+                flushDraftAutosaveNow();
+                SessionHistoryStore.SavedSession activated = historyStore.selectSession(s.id);
+                applySavedSessionToUi(activated, true);
+            }
+        });
+
+        JPanel sessionRow = new JPanel(new BorderLayout(6, 0));
+        sessionRow.setOpaque(false);
+        sessionRow.add(barLabel("HISTORY"), BorderLayout.WEST);
+        sessionRow.add(sessionCombo, BorderLayout.CENTER);
+
+        JPanel sessionBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        sessionBtns.setOpaque(false);
+        newSessionBtn = theme.styleCompactButton(new JButton("+ New"));
+        newSessionBtn.setToolTipText("Start a fresh persistent chat session (Cmd/Ctrl+N)");
+        newSessionBtn.addActionListener(e -> startNewChatSession());
+
+        deleteSessionBtn = theme.styleCompactButton(new JButton("Delete"));
+        deleteSessionBtn.setToolTipText("Delete selected chat session from disk history");
+        deleteSessionBtn.addActionListener(e -> deleteActiveChatSession());
+
+        sessionBtns.add(newSessionBtn);
+        sessionBtns.add(deleteSessionBtn);
+        sessionRow.add(sessionBtns, BorderLayout.EAST);
+        section.add(sessionRow, BorderLayout.NORTH);
+
+        turnCombo.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object val, int idx, boolean sel, boolean foc) {
+                JLabel l = (JLabel) super.getListCellRendererComponent(list, val, idx, sel, foc);
+                if (val instanceof SessionHistoryStore.SavedTurn t) {
+                    l.setText(formatSavedTurnLabel(t));
+                    l.setToolTipText(t.prompt == null ? "" : (t.prompt.length() > 140 ? t.prompt.substring(0, 140) + "…" : t.prompt));
+                }
+                return l;
+            }
+        });
+        turnCombo.addActionListener(e -> {
+            if (updatingControls || isRunning) return;
+            Object sel = turnCombo.getSelectedItem();
+            if (sel instanceof SessionHistoryStore.SavedTurn t) {
+                applySavedTurnToUi(t, false);
+            }
+        });
+
+        turnHistoryRow = new JPanel(new BorderLayout(6, 0));
+        turnHistoryRow.setOpaque(false);
+        turnHistoryRow.add(barLabel("RUNS"), BorderLayout.WEST);
+        turnHistoryRow.add(turnCombo, BorderLayout.CENTER);
+
+        retryRunBtn = theme.styleCompactButton(new JButton("↻ Retry"));
+        retryRunBtn.setToolTipText("Restore this run's prompt & workflow mode and re-execute with self-healing");
+        retryRunBtn.addActionListener(e -> retrySelectedSavedTurn());
+        turnHistoryRow.add(retryRunBtn, BorderLayout.EAST);
+        turnHistoryRow.setVisible(turnComboModel.getSize() > 0);
+
+        section.add(turnHistoryRow, BorderLayout.SOUTH);
+        return section;
+    }
+
     private JPanel buildLeftComposerPane() {
         JPanel pane = new JPanel(new BorderLayout(0, 0));
         pane.setBackground(theme.bgSurface);
         pane.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, theme.borderSubtle));
 
-        // Top section: Heading + Quick Templates (2 neat rows so all 5 are always visible)
+        // Top section: Persistent Session Switcher + Heading + Quick Templates
         JPanel top = new JPanel(new BorderLayout(0, 7));
         top.setOpaque(false);
         top.setBorder(BorderFactory.createCompoundBorder(
@@ -703,7 +883,12 @@ public final class TriModelDesktopFrame extends JFrame {
         clearPromptBtn.addActionListener(e -> promptArea.setText(""));
         templates.add(clearPromptBtn);
         top.add(templates, BorderLayout.SOUTH);
-        pane.add(top, BorderLayout.NORTH);
+
+        JPanel composerNorth = new JPanel(new BorderLayout());
+        composerNorth.setOpaque(false);
+        composerNorth.add(buildSessionHistorySection(), BorderLayout.NORTH);
+        composerNorth.add(top, BorderLayout.SOUTH);
+        pane.add(composerNorth, BorderLayout.NORTH);
 
         // Center: Prompt Editor + Context Controls + Chips
         JPanel body = new JPanel(new BorderLayout(0, 8));
@@ -898,6 +1083,7 @@ public final class TriModelDesktopFrame extends JFrame {
         JPanel northBanners = new JPanel(new BorderLayout());
         northBanners.setOpaque(false);
         northBanners.add(banner, BorderLayout.NORTH);
+        northBanners.add(flightDeckPanel, BorderLayout.CENTER);
         northBanners.add(midRunApprovalBanner, BorderLayout.SOUTH);
         pane.add(northBanners, BorderLayout.NORTH);
 
@@ -1490,6 +1676,7 @@ public final class TriModelDesktopFrame extends JFrame {
         pendingGateFuture = null;
         midRunApprovalBanner.setVisible(false);
         approveOutputHeaderBtn.setEnabled(false);
+        setHistoryControlsEnabled(false);
         cancelFlag = new AtomicBoolean(false);
         runStartMillis = System.currentTimeMillis();
         activeBannerBase = "Running " + mode.getDisplayName();
@@ -1499,6 +1686,9 @@ public final class TriModelDesktopFrame extends JFrame {
         statusLabel.setForeground(theme.textSecondary);
         statusLabel.setText(activeBannerBase);
         telemetryLabel.setText("");
+        flightDeckPanel.resetForNewRun();
+        activeHistoryTurnId = historyStore.beginInProgressTurn(prompt, mode, wsRoot);
+        refreshHistoryCombos();
         elapsedTimer.start();
 
         outputTabs.setSelectedIndex(1); // Focus Stage Timeline live
@@ -1506,6 +1696,7 @@ public final class TriModelDesktopFrame extends JFrame {
 
         final AtomicBoolean thisRunCancel = cancelFlag;
         final String runWsRoot = wsRoot;
+        final String thisTurnId = activeHistoryTurnId;
         final boolean gateBeforeCoder = pauseBeforeCoderCheck.isSelected() && mode == OrchestrationMode.PIPELINE;
 
         OrchestrationEngine.ApprovalGate approvalGate = !gateBeforeCoder ? null : (gateTitle, planStage, planMd) -> {
@@ -1542,6 +1733,7 @@ public final class TriModelDesktopFrame extends JFrame {
 
         Thread worker = new Thread(() -> {
             OrchestrationEngine engine = new OrchestrationEngine(clients);
+            activeEngine = engine;
             OrchestrationResult result = engine.execute(prompt, options, new OrchestrationListener() {
                 @Override
                 public void onStageStarted(String stageId, String stageName, ModelProviderType provider, String modelId) {
@@ -1553,6 +1745,8 @@ public final class TriModelDesktopFrame extends JFrame {
                         upsertLiveStage(new StageResult(
                                 stageId, stageName, "", provider, modelId, StageResult.Status.RUNNING, null, ""
                         ));
+                        refreshFlightDeckNow(engine);
+                        updateLiveProviderPane(provider);
                         if (midPipelineApprovedInThisRun) {
                             coderVisualizerPanel.appendCoderStageNote("Started " + stageName + " (" + provider.getShortName() + ")");
                         }
@@ -1560,10 +1754,23 @@ public final class TriModelDesktopFrame extends JFrame {
                 }
 
                 @Override
+                public void onStageProgress(
+                        String stageId,
+                        String stageName,
+                        ModelProviderType provider,
+                        String modelId,
+                        ModelProgressEvent event
+                ) {
+                    handleStageProgressEvent(engine, stageName, provider, event);
+                }
+
+                @Override
                 public void onStageCompleted(StageResult stageResult) {
                     SwingUtilities.invokeLater(() -> {
                         upsertLiveStage(stageResult);
                         updateLiveProviderPane(stageResult.provider());
+                        refreshFlightDeckNow(engine);
+                        historyStore.checkpointStage(thisTurnId, stageResult, new EnumMap<>(lastProviderMarkdown));
                         if (midPipelineApprovedInThisRun) {
                             coderVisualizerPanel.appendCoderStageNote("Completed " + stageResult.stageName()
                                     + " (" + stageResult.provider().getShortName() + ")");
@@ -1577,6 +1784,7 @@ public final class TriModelDesktopFrame extends JFrame {
                         liveNotes.add(message);
                         activeBannerBase = message;
                         statusLabel.setText(message);
+                        refreshFlightDeckNow(engine);
                         renderLiveTimelineHtml();
                         if (midPipelineApprovedInThisRun) {
                             coderVisualizerPanel.appendCoderStageNote(message);
@@ -1735,10 +1943,17 @@ public final class TriModelDesktopFrame extends JFrame {
         String coderName = coderPref != null ? coderPref.getShortName() : "Coder";
         String targetLabel = currentCoderTargetLabel();
 
+        final String origTask = !lastUserPromptText.isBlank()
+                ? lastUserPromptText
+                : (promptArea.getText() == null || promptArea.getText().trim().isEmpty()
+                ? "Approved Coder Implementation (" + targetLabel + ")"
+                : promptArea.getText().trim());
+
         isRunning = true;
         midPipelineApprovedInThisRun = false;
         approveOutputHeaderBtn.setEnabled(false);
         midRunApprovalBanner.setVisible(false);
+        setHistoryControlsEnabled(false);
         cancelFlag = new AtomicBoolean(false);
         runStartMillis = System.currentTimeMillis();
         activeBannerBase = coderName + " Implementing Changes (" + targetLabel + ")";
@@ -1747,6 +1962,13 @@ public final class TriModelDesktopFrame extends JFrame {
         runBtn.setEnabled(false);
         statusLabel.setForeground(theme.textSecondary);
         statusLabel.setText(activeBannerBase);
+        flightDeckPanel.resetForNewRun();
+        activeHistoryTurnId = historyStore.beginInProgressTurn(
+                "[Coder Pass] " + origTask,
+                options.mode(),
+                configStore.getWorkspaceRoot()
+        );
+        refreshHistoryCombos();
         elapsedTimer.start();
 
         coderVisualizerPanel.markApprovedAndCoderStarted(coderName, targetLabel, developerNotes);
@@ -1754,13 +1976,12 @@ public final class TriModelDesktopFrame extends JFrame {
 
         final AtomicBoolean thisRunCancel = cancelFlag;
         final String runTargetDir = targetDir;
+        final String thisTurnId = activeHistoryTurnId;
         final boolean allowDirectWorktreeEdits = inLinkedWorktree;
-        final String origTask = !lastUserPromptText.isBlank()
-                ? lastUserPromptText
-                : (promptArea.getText() == null ? "" : promptArea.getText().trim());
 
         Thread worker = new Thread(() -> {
             OrchestrationEngine engine = new OrchestrationEngine(clients);
+            activeEngine = engine;
             OrchestrationResult result = engine.executeApprovedCoderPass(
                     origTask,
                     approvedMarkdown,
@@ -1777,8 +1998,21 @@ public final class TriModelDesktopFrame extends JFrame {
                                 upsertLiveStage(new StageResult(
                                         stageId, stageName, "", provider, modelId, StageResult.Status.RUNNING, null, ""
                                 ));
+                                refreshFlightDeckNow(engine);
+                                updateLiveProviderPane(provider);
                                 coderVisualizerPanel.appendCoderStageNote("Running " + label);
                             });
+                        }
+
+                        @Override
+                        public void onStageProgress(
+                                String stageId,
+                                String stageName,
+                                ModelProviderType provider,
+                                String modelId,
+                                ModelProgressEvent event
+                        ) {
+                            handleStageProgressEvent(engine, stageName, provider, event);
                         }
 
                         @Override
@@ -1786,6 +2020,8 @@ public final class TriModelDesktopFrame extends JFrame {
                             SwingUtilities.invokeLater(() -> {
                                 upsertLiveStage(stageResult);
                                 updateLiveProviderPane(stageResult.provider());
+                                refreshFlightDeckNow(engine);
+                                historyStore.checkpointStage(thisTurnId, stageResult, new EnumMap<>(lastProviderMarkdown));
                             });
                         }
 
@@ -1795,6 +2031,7 @@ public final class TriModelDesktopFrame extends JFrame {
                                 liveNotes.add(message);
                                 activeBannerBase = message;
                                 statusLabel.setText(message);
+                                refreshFlightDeckNow(engine);
                                 renderLiveTimelineHtml();
                                 coderVisualizerPanel.appendCoderStageNote(message);
                             });
@@ -1810,6 +2047,79 @@ public final class TriModelDesktopFrame extends JFrame {
         }, "TriModelDesktop-ApprovedCoder");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    private void handleStageProgressEvent(
+            OrchestrationEngine engine,
+            String stageName,
+            ModelProviderType provider,
+            ModelProgressEvent event
+    ) {
+        if (event == null) return;
+        boolean milestone = switch (event.kind()) {
+            case CONNECTED, DELIVERED, ACKNOWLEDGED, SELF_HEALING, FAILOVER, READING_FILE, EDITING_FILE, SEARCHING -> true;
+            default -> false;
+        };
+        long now = System.currentTimeMillis();
+        if (!milestone && (now - lastProgressUiRefreshMs) < 240L) {
+            return;
+        }
+        lastProgressUiRefreshMs = now;
+        SwingUtilities.invokeLater(() -> {
+            if (!isRunning) return;
+            if (milestone && !event.message().isBlank()) {
+                String provShort = provider != null ? provider.getShortName() : "Model";
+                activeBannerBase = stageName + " (" + provShort + ") — " + event.message();
+                if (pendingGateFuture == null) {
+                    statusLabel.setForeground(
+                            (event.kind() == ModelProgressEvent.Kind.SELF_HEALING || event.kind() == ModelProgressEvent.Kind.FAILOVER)
+                                    ? theme.statusWarn
+                                    : theme.textSecondary
+                    );
+                    statusLabel.setText(activeBannerBase);
+                }
+            }
+            refreshFlightDeckNow(engine);
+            renderLiveTimelineHtml();
+            if (provider != null) {
+                updateLiveProviderPane(provider);
+            }
+        });
+    }
+
+    private void refreshFlightDeckNow(OrchestrationEngine engine) {
+        if (engine != null && engine.getActiveSupervisor() != null) {
+            flightDeckPanel.updateSnapshots(engine.getActiveSupervisor().snapshotAllStages(), isRunning);
+        }
+    }
+
+    private Map<String, SelfHealingSupervisor.StageFlightSnapshot> currentFlightSnapshotMap() {
+        OrchestrationEngine eng = activeEngine;
+        if (eng == null || eng.getActiveSupervisor() == null) {
+            return Map.of();
+        }
+        Map<String, SelfHealingSupervisor.StageFlightSnapshot> map = new HashMap<>();
+        for (SelfHealingSupervisor.StageFlightSnapshot s : eng.getActiveSupervisor().snapshotAllStages()) {
+            map.put(s.stageId(), s);
+        }
+        return map;
+    }
+
+    public boolean triggerManualStageHeal(String stageId) {
+        OrchestrationEngine eng = activeEngine;
+        if (eng == null || eng.getActiveSupervisor() == null) {
+            return false;
+        }
+        boolean triggered = eng.getActiveSupervisor().triggerManualHeal(stageId);
+        if (triggered) {
+            SwingUtilities.invokeLater(() -> {
+                statusLabel.setForeground(theme.statusWarn);
+                statusLabel.setText("Manual self-heal triggered — recovering stage with compact anti-crawl request...");
+                refreshFlightDeckNow(eng);
+                renderLiveTimelineHtml();
+            });
+        }
+        return triggered;
     }
 
     private List<ProposedChangeEntry> computeChangeEntries(String wsRoot, List<ProposedFileChange> changes) {
@@ -1885,40 +2195,100 @@ public final class TriModelDesktopFrame extends JFrame {
 
     private void updateLiveProviderPane(ModelProviderType provider) {
         if (provider == null) return;
-        StringBuilder sb = new StringBuilder();
+        Map<String, SelfHealingSupervisor.StageFlightSnapshot> flightMap = currentFlightSnapshotMap();
+        StringBuilder completedSb = new StringBuilder();
+        StringBuilder liveRunningSb = new StringBuilder();
+
         for (StageResult sr : liveStages) {
-            if (sr.provider() == provider && sr.status() != StageResult.Status.RUNNING) {
-                if (sb.length() > 0) sb.append("\n\n---\n\n");
-                sb.append("### ").append(sr.stageName());
-                if (!sr.modelId().isBlank()) sb.append(" (`").append(sr.modelId()).append("`)");
-                sb.append("\n\n");
+            SelfHealingSupervisor.StageFlightSnapshot snap = flightMap.get(sr.stageId());
+            ModelProviderType effectiveProv = (snap != null && snap.activeProvider() != null)
+                    ? snap.activeProvider()
+                    : sr.provider();
+            if (effectiveProv != provider) {
+                continue;
+            }
+            if (sr.status() == StageResult.Status.RUNNING) {
+                if (liveRunningSb.length() > 0) liveRunningSb.append("\n\n---\n\n");
+                liveRunningSb.append("### [IN PROGRESS] ").append(sr.stageName());
+                String mid = (snap != null && !snap.activeModelId().isBlank()) ? snap.activeModelId() : sr.modelId();
+                if (!mid.isBlank()) liveRunningSb.append(" (`").append(mid).append("`)");
+                liveRunningSb.append("\n\n");
+                if (snap != null) {
+                    liveRunningSb.append(String.format(Locale.US,
+                            "**Delivery:** `%s` | **Attempt:** `%d/%d` | **Heartbeat:** `%ds ago` | **Elapsed:** `%ds` | **Received:** `%.1f KB`\n\n",
+                            snap.phase().name(), snap.attempt(), snap.maxAttempts(),
+                            snap.secondsSinceHeartbeat(), snap.elapsedSeconds(),
+                            snap.charsReceived() / 1024.0));
+                    if (!snap.latestActivity().isBlank()) {
+                        liveRunningSb.append("> **Live Activity:** ").append(snap.latestActivity()).append("\n\n");
+                    }
+                    if (!snap.streamPreview().isBlank()) {
+                        String preview = snap.streamPreview();
+                        if (preview.length() > 8_000) {
+                            preview = "...[streaming]...\n" + preview.substring(preview.length() - 8_000);
+                        }
+                        liveRunningSb.append(preview).append("\n");
+                    }
+                } else {
+                    liveRunningSb.append("> *Dispatching request to ").append(provider.getShortName()).append("...*\n");
+                }
+            } else {
+                if (completedSb.length() > 0) completedSb.append("\n\n---\n\n");
+                completedSb.append("### ").append(sr.stageName());
+                if (!sr.modelId().isBlank()) completedSb.append(" (`").append(sr.modelId()).append("`)");
+                completedSb.append("\n\n");
+                if (sr.roleDescription() != null && sr.roleDescription().contains("[Self-healed")) {
+                    completedSb.append("> *").append(sr.roleDescription()).append("*\n\n");
+                }
                 if (sr.response() != null && sr.response().success()) {
-                    sb.append(sr.response().content());
+                    completedSb.append(sr.response().content());
                 } else if (sr.response() != null) {
-                    sb.append("> **Error:** ").append(sr.response().errorMessage());
+                    completedSb.append("> **Error:** ").append(sr.response().errorMessage());
                 }
             }
         }
-        String md = sb.toString();
-        lastProviderMarkdown.put(provider, md);
+
+        String completedMd = completedSb.toString();
+        if (!completedMd.isBlank() || !isRunning) {
+            lastProviderMarkdown.put(provider, completedMd);
+        }
+        String displayMd = completedMd;
+        if (liveRunningSb.length() > 0) {
+            displayMd = displayMd.isBlank()
+                    ? liveRunningSb.toString()
+                    : (displayMd + "\n\n---\n\n" + liveRunningSb);
+        }
+        if (displayMd.isBlank()) {
+            displayMd = "### " + provider.getFullName() + "\n\nResponses from " + provider.getShortName() + " will appear here.";
+        }
         JEditorPane pane = providerOutputPanes.get(provider);
         if (pane != null) {
-            pane.setText(DesktopMarkdownRenderer.toHtmlDocument(md, theme));
-            pane.setCaretPosition(0);
+            pane.setText(DesktopMarkdownRenderer.toHtmlDocument(displayMd, theme));
+            if (!isRunning) {
+                pane.setCaretPosition(0);
+            }
         }
     }
 
     private void renderLiveTimelineHtml() {
         if (liveStages.isEmpty() && liveNotes.isEmpty()) {
             timelinePane.setText(DesktopMarkdownRenderer.toHtmlDocument(
-                    "### Stage Timeline\n\nLive stage executions, reasoning traces, verdicts, and token telemetry will stream here.",
+                    "### Stage Timeline\n\nLive request delivery, first-byte ACKs, heartbeats, self-healing events, reasoning traces, and verdicts stream here in real time.",
                     theme
             ));
             return;
         }
+        Map<String, SelfHealingSupervisor.StageFlightSnapshot> flightMap = currentFlightSnapshotMap();
         StringBuilder md = new StringBuilder();
         for (StageResult sr : liveStages) {
-            String prov = sr.provider() != null ? sr.provider().getShortName() : "Model";
+            SelfHealingSupervisor.StageFlightSnapshot snap = flightMap.get(sr.stageId());
+            ModelProviderType displayProv = (sr.status() == StageResult.Status.RUNNING && snap != null && snap.activeProvider() != null)
+                    ? snap.activeProvider()
+                    : sr.provider();
+            String prov = displayProv != null ? displayProv.getShortName() : "Model";
+            String mid = (sr.status() == StageResult.Status.RUNNING && snap != null && !snap.activeModelId().isBlank())
+                    ? snap.activeModelId()
+                    : sr.modelId();
             String statusBadge = switch (sr.status()) {
                 case COMPLETED -> "[VERIFIED]";
                 case FAILED -> "[CRITICAL]";
@@ -1926,14 +2296,41 @@ public final class TriModelDesktopFrame extends JFrame {
             };
             md.append("## ").append(statusBadge).append(" ").append(sr.stageName())
                     .append(" — ").append(prov);
-            if (!sr.modelId().isBlank()) {
-                md.append(" (`").append(sr.modelId()).append("`)");
+            if (!mid.isBlank()) {
+                md.append(" (`").append(mid).append("`)");
             }
             md.append("\n\n");
 
             if (sr.status() == StageResult.Status.RUNNING) {
-                md.append("> *Waiting for ").append(prov).append(" response...*\n\n");
+                if (snap != null) {
+                    md.append(String.format(Locale.US,
+                            "**Delivery:** `%s` | **Attempt:** `%d/%d` | **Heartbeat:** `%ds ago` | **Elapsed:** `%ds` | **Received:** `%.1f KB`\n\n",
+                            snap.phase().name(), snap.attempt(), snap.maxAttempts(),
+                            snap.secondsSinceHeartbeat(), snap.elapsedSeconds(),
+                            snap.charsReceived() / 1024.0));
+                    if (snap.failedOver() && snap.assignedProvider() != snap.activeProvider()) {
+                        md.append("> **Self-Heal Failover:** Routed from `")
+                                .append(snap.assignedProvider().getShortName())
+                                .append("` to healthy peer `")
+                                .append(snap.activeProvider().getShortName())
+                                .append("`\n\n");
+                    }
+                    md.append("> **Live Activity:** ").append(snap.latestActivity()).append("\n\n");
+                    if (!snap.streamPreview().isBlank()) {
+                        String preview = snap.streamPreview();
+                        if (preview.length() > 6_000) {
+                            preview = "...[live stream]...\n" + preview.substring(preview.length() - 6_000);
+                        }
+                        md.append(preview).append("\n\n");
+                    }
+                } else {
+                    md.append("> *Dispatching request to ").append(prov).append("...*\n\n");
+                }
+                md.append("---\n\n");
                 continue;
+            }
+            if (sr.roleDescription() != null && sr.roleDescription().contains("[Self-healed")) {
+                md.append("> **Recovery Provenance:** ").append(sr.roleDescription()).append("\n\n");
             }
             if (sr.response() != null) {
                 String metaLine = String.format(Locale.US, "**Status:** `%s` | **Latency:** `%.1fs` | **Tokens:** `%d in / %d out`",
@@ -1957,7 +2354,18 @@ public final class TriModelDesktopFrame extends JFrame {
             }
             md.append("---\n\n");
         }
+        if (!liveNotes.isEmpty()) {
+            md.append("### Orchestrator & Self-Healing Event Log\n");
+            int start = Math.max(0, liveNotes.size() - 12);
+            for (int i = start; i < liveNotes.size(); i++) {
+                md.append("- ").append(liveNotes.get(i)).append("\n");
+            }
+            md.append("\n");
+        }
         timelinePane.setText(DesktopMarkdownRenderer.toHtmlDocument(md.toString(), theme));
+        if (!isRunning) {
+            timelinePane.setCaretPosition(0);
+        }
     }
 
     private void finishOrchestrationOnEdt(
@@ -1974,7 +2382,15 @@ public final class TriModelDesktopFrame extends JFrame {
         runProgressBar.setVisible(false);
         stopBtn.setVisible(false);
         runBtn.setEnabled(true);
+        setHistoryControlsEnabled(true);
 
+        OrchestrationEngine finishedEngine = activeEngine;
+        if (finishedEngine != null && finishedEngine.getActiveSupervisor() != null) {
+            flightDeckPanel.updateSnapshots(finishedEngine.getActiveSupervisor().snapshotAllStages(), false);
+        }
+
+        boolean anySelfHealed = result.stages().stream()
+                .anyMatch(s -> s.roleDescription() != null && s.roleDescription().contains("[Self-healed"));
         double secs = result.totalLatencyMs() / 1000.0;
         if (result.cancelled()) {
             statusLabel.setForeground(theme.statusWarn);
@@ -1982,6 +2398,11 @@ public final class TriModelDesktopFrame extends JFrame {
         } else if (result.hasErrors() && result.finalOutput().isBlank()) {
             statusLabel.setForeground(theme.statusErr);
             statusLabel.setText("Failed: " + result.errorSummary());
+        } else if (anySelfHealed) {
+            statusLabel.setForeground(theme.statusOk);
+            statusLabel.setText(String.format(Locale.US,
+                    "Completed %d stage(s) in %.1fs (auto-recovered via Self-Healing Supervisor)",
+                    result.stages().size(), secs));
         } else {
             statusLabel.setForeground(theme.statusOk);
             statusLabel.setText(String.format(Locale.US, "Completed %d stage(s) in %.1fs", result.stages().size(), secs));
@@ -2015,6 +2436,14 @@ public final class TriModelDesktopFrame extends JFrame {
             changeList.setSelectedIndex(0);
         }
         refreshChangesInspector();
+
+        List<ChatMessage> historyCopy;
+        synchronized (conversationHistory) {
+            historyCopy = new ArrayList<>(conversationHistory);
+        }
+        historyStore.finalizeTurn(activeHistoryTurnId, result, new EnumMap<>(lastProviderMarkdown), historyCopy);
+        activeHistoryTurnId = null;
+        refreshHistoryCombos();
 
         boolean approvedFlow = wasDedicatedApprovedCoderPass || midPipelineApprovedInThisRun;
         midPipelineApprovedInThisRun = false;
@@ -2141,11 +2570,260 @@ public final class TriModelDesktopFrame extends JFrame {
         }
     }
 
+    /* ------------------------------------------------------------------------
+       Persistent Disk Session & Run History Management
+       ------------------------------------------------------------------------ */
+    private void scheduleDraftAutosave() {
+        if (updatingControls || isRunning) {
+            return;
+        }
+        draftSaveTimer.restart();
+    }
+
+    private void flushDraftAutosaveNow() {
+        if (draftSaveTimer.isRunning()) {
+            draftSaveTimer.stop();
+        }
+        saveCurrentDraftToHistory();
+    }
+
+    private void saveCurrentDraftToHistory() {
+        if (updatingControls || historyStore == null) {
+            return;
+        }
+        String draft = promptArea.getText() == null ? "" : promptArea.getText();
+        historyStore.updateDraftPrompt(draft, configStore.getWorkspaceRoot());
+    }
+
+    private void setHistoryControlsEnabled(boolean enabled) {
+        sessionCombo.setEnabled(enabled);
+        turnCombo.setEnabled(enabled);
+        if (newSessionBtn != null) newSessionBtn.setEnabled(enabled);
+        if (deleteSessionBtn != null) deleteSessionBtn.setEnabled(enabled);
+        if (retryRunBtn != null) retryRunBtn.setEnabled(enabled);
+    }
+
+    private static String formatSavedTurnLabel(SessionHistoryStore.SavedTurn turn) {
+        String ts = TURN_TIME_FMT.format(Instant.ofEpochMilli(turn.timestampMs));
+        String icon = switch (turn.status == null ? "" : turn.status) {
+            case "SELF_HEALED" -> "✓↻ ";
+            case "COMPLETED" -> "✓ ";
+            case "FAILED" -> "✕ ";
+            case "INTERRUPTED", "CANCELLED" -> "⚠ ";
+            default -> "● ";
+        };
+        String p = (turn.prompt == null || turn.prompt.isBlank()) ? "(run)" : turn.prompt.trim().split("\\R")[0].trim();
+        if (p.length() > 30) {
+            p = p.substring(0, 29) + "…";
+        }
+        return icon + "[" + ts + "] " + p;
+    }
+
+    private void refreshHistoryCombos() {
+        if (historyStore == null) return;
+        boolean prev = updatingControls;
+        updatingControls = true;
+        try {
+            SessionHistoryStore.SavedSession active = historyStore.getOrCreateActiveSession(configStore.getWorkspaceRoot());
+            List<SessionHistoryStore.SavedSession> allSessions = historyStore.listSessions();
+            sessionComboModel.removeAllElements();
+            SessionHistoryStore.SavedSession toSelectSession = null;
+            for (SessionHistoryStore.SavedSession s : allSessions) {
+                sessionComboModel.addElement(s);
+                if (s.id.equals(active.id)) {
+                    toSelectSession = s;
+                }
+            }
+            if (toSelectSession != null) {
+                sessionComboModel.setSelectedItem(toSelectSession);
+            }
+
+            turnComboModel.removeAllElements();
+            if (active.turns != null) {
+                for (int i = active.turns.size() - 1; i >= 0; i--) {
+                    turnComboModel.addElement(active.turns.get(i));
+                }
+            }
+            if (turnComboModel.getSize() > 0) {
+                turnComboModel.setSelectedItem(turnComboModel.getElementAt(0));
+            }
+            if (turnHistoryRow != null) {
+                turnHistoryRow.setVisible(turnComboModel.getSize() > 0);
+            }
+        } finally {
+            updatingControls = prev;
+        }
+    }
+
+    private void restoreActiveSessionFromDisk() {
+        SessionHistoryStore.SavedSession active = historyStore.getOrCreateActiveSession(configStore.getWorkspaceRoot());
+        applySavedSessionToUi(active, false);
+    }
+
+    private void applySavedSessionToUi(SessionHistoryStore.SavedSession session, boolean interactiveSwitch) {
+        if (session == null) return;
+        synchronized (conversationHistory) {
+            conversationHistory.clear();
+            if (session.conversationHistory != null) {
+                conversationHistory.addAll(session.conversationHistory);
+            }
+        }
+
+        boolean hasTurns = session.turns != null && !session.turns.isEmpty();
+        if (hasTurns) {
+            if (session.lastMode != null) {
+                boolean prev = updatingControls;
+                updatingControls = true;
+                try {
+                    modeCombo.setSelectedItem(session.lastMode);
+                    updateRoleVisibilityForMode(session.lastMode);
+                } finally {
+                    updatingControls = prev;
+                }
+            }
+            SessionHistoryStore.SavedTurn latest = session.turns.get(session.turns.size() - 1);
+            applySavedTurnToUi(latest, false);
+        } else {
+            liveStages.clear();
+            liveNotes.clear();
+            lastFinalMarkdown = "";
+            lastUserPromptText = "";
+            lastProviderMarkdown.clear();
+            changeListModel.clear();
+            stagedVisualizerChanges.clear();
+            flightDeckPanel.setVisible(false);
+            telemetryLabel.setText("");
+            outputTabs.setTitleAt(1, " Timeline (0) ");
+            outputTabs.setTitleAt(5, " Code Changes (0) ");
+            rerenderAllMarkdownPanes();
+            refreshChangesInspector();
+            if (interactiveSwitch) {
+                statusLabel.setForeground(theme.textSecondary);
+                statusLabel.setText("Switched to session: " + session.title);
+            }
+        }
+
+        boolean prev = updatingControls;
+        updatingControls = true;
+        try {
+            promptArea.setText(session.draftPrompt == null ? "" : session.draftPrompt);
+        } finally {
+            updatingControls = prev;
+        }
+
+        refreshHistoryCombos();
+        refreshHeaderBadges();
+        if (approveOutputHeaderBtn != null) {
+            approveOutputHeaderBtn.setEnabled(!getActiveApprovableMarkdown().isBlank());
+        }
+    }
+
+    private void applySavedTurnToUi(SessionHistoryStore.SavedTurn turn, boolean copyTurnPromptToEditor) {
+        if (turn == null) return;
+        lastUserPromptText = turn.prompt == null ? "" : turn.prompt;
+        if (copyTurnPromptToEditor && !lastUserPromptText.isBlank()) {
+            boolean prev = updatingControls;
+            updatingControls = true;
+            try {
+                promptArea.setText(lastUserPromptText);
+            } finally {
+                updatingControls = prev;
+            }
+        }
+
+        liveStages.clear();
+        liveNotes.clear();
+        liveStages.addAll(turn.toStageResults());
+        lastFinalMarkdown = turn.finalMarkdown == null ? "" : turn.finalMarkdown;
+
+        lastProviderMarkdown.clear();
+        if (turn.providerMarkdown != null) {
+            lastProviderMarkdown.putAll(turn.providerMarkdown);
+        }
+        for (ModelProviderType p : ModelProviderType.values()) {
+            if (!lastProviderMarkdown.containsKey(p) || lastProviderMarkdown.get(p).isBlank()) {
+                updateLiveProviderPane(p);
+            }
+        }
+
+        List<ProposedChangeEntry> entries = computeChangeEntries(configStore.getWorkspaceRoot(), turn.proposedChanges);
+        changeListModel.clear();
+        for (ProposedChangeEntry entry : entries) {
+            changeListModel.addElement(entry);
+        }
+        outputTabs.setTitleAt(1, " Timeline (" + liveStages.size() + ") ");
+        outputTabs.setTitleAt(5, " Code Changes (" + changeListModel.size() + ") ");
+        rerenderAllMarkdownPanes();
+        if (!changeListModel.isEmpty()) {
+            changeList.setSelectedIndex(0);
+        }
+        refreshChangesInspector();
+
+        double secs = turn.latencyMs / 1000.0;
+        if (turn.latencyMs > 0 || turn.inputTokens > 0 || turn.outputTokens > 0) {
+            telemetryLabel.setText(String.format(Locale.US, "%.1fs • %d in / %d out tokens",
+                    secs, turn.inputTokens, turn.outputTokens));
+        } else {
+            telemetryLabel.setText("");
+        }
+        statusLabel.setForeground("FAILED".equals(turn.status) || "INTERRUPTED".equals(turn.status)
+                ? theme.statusWarn
+                : theme.statusOk);
+        statusLabel.setText("Restored saved run [" + turn.status + "] — " + liveStages.size()
+                + " stage(s) (click '↻ Retry' to re-run)");
+        if (approveOutputHeaderBtn != null) {
+            approveOutputHeaderBtn.setEnabled(!getActiveApprovableMarkdown().isBlank());
+        }
+    }
+
+    public void startNewChatSession() {
+        if (isRunning) return;
+        flushDraftAutosaveNow();
+        SessionHistoryStore.SavedSession fresh = historyStore.createNewSession(configStore.getWorkspaceRoot());
+        applySavedSessionToUi(fresh, true);
+        statusLabel.setForeground(theme.textSecondary);
+        statusLabel.setText("Started new persistent chat session — previous sessions remain saved in HISTORY.");
+    }
+
+    public void deleteActiveChatSession() {
+        if (isRunning) return;
+        SessionHistoryStore.SavedSession active = historyStore.getOrCreateActiveSession(configStore.getWorkspaceRoot());
+        SessionHistoryStore.SavedSession next = historyStore.deleteSession(active.id, configStore.getWorkspaceRoot());
+        applySavedSessionToUi(next, true);
+        statusLabel.setForeground(theme.textSecondary);
+        statusLabel.setText("Deleted session from history.");
+    }
+
+    public void retrySelectedSavedTurn() {
+        if (isRunning) return;
+        Object sel = turnCombo.getSelectedItem();
+        if (!(sel instanceof SessionHistoryStore.SavedTurn turn) || turn.prompt == null || turn.prompt.isBlank()) {
+            return;
+        }
+        if (turn.mode != null) {
+            modeCombo.setSelectedItem(turn.mode);
+        }
+        promptArea.setText(turn.prompt);
+        startOrchestrationRun();
+    }
+
     private void clearSessionHistory() {
         conversationHistory.clear();
+        historyStore.clearActiveSessionTurns();
+        liveStages.clear();
+        liveNotes.clear();
+        lastFinalMarkdown = "";
+        lastProviderMarkdown.clear();
+        changeListModel.clear();
+        flightDeckPanel.setVisible(false);
+        outputTabs.setTitleAt(1, " Timeline (0) ");
+        outputTabs.setTitleAt(5, " Code Changes (0) ");
+        rerenderAllMarkdownPanes();
+        refreshChangesInspector();
+        refreshHistoryCombos();
         refreshHeaderBadges();
         statusLabel.setForeground(theme.textSecondary);
-        statusLabel.setText("Cleared multi-turn session history.");
+        statusLabel.setText("Cleared current session history.");
     }
 
     private void rerenderAllMarkdownPanes() {
@@ -2441,6 +3119,28 @@ public final class TriModelDesktopFrame extends JFrame {
 
     public boolean isAwaitingApprovalGateForTest() {
         return pendingGateFuture != null;
+    }
+
+    public SessionHistoryStore getHistoryStoreForTest() {
+        return historyStore;
+    }
+
+    public FlightDeckMonitorPanel getFlightDeckForTest() {
+        return flightDeckPanel;
+    }
+
+    public String getLastFinalMarkdownForTest() {
+        return lastFinalMarkdown;
+    }
+
+    public int getConversationTurnCountForTest() {
+        synchronized (conversationHistory) {
+            return conversationHistory.size() / 2;
+        }
+    }
+
+    public void setOrchestrationModeForTest(OrchestrationMode mode) {
+        modeCombo.setSelectedItem(mode);
     }
 
     private static final class StatusDotIcon implements Icon {

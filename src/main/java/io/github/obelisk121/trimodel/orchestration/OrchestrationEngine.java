@@ -146,12 +146,31 @@ public final class OrchestrationEngine {
     }
 
     private final Map<ModelProviderType, ModelClient> clients;
+    private final int maxSelfHealSameProviderAttempts;
+    private final long selfHealBackoffMs;
+    private volatile SelfHealingSupervisor activeSupervisor;
 
     public OrchestrationEngine(Map<ModelProviderType, ModelClient> clients) {
+        this(clients, 2, 1400L);
+    }
+
+    public OrchestrationEngine(
+            Map<ModelProviderType, ModelClient> clients,
+            int maxSelfHealSameProviderAttempts,
+            long selfHealBackoffMs
+    ) {
         this.clients = new EnumMap<>(ModelProviderType.class);
         if (clients != null) {
             this.clients.putAll(clients);
         }
+        this.maxSelfHealSameProviderAttempts = Math.max(1, maxSelfHealSameProviderAttempts);
+        this.selfHealBackoffMs = Math.max(0L, selfHealBackoffMs);
+        this.activeSupervisor = new SelfHealingSupervisor(
+                this.clients, this.maxSelfHealSameProviderAttempts, this.selfHealBackoffMs);
+    }
+
+    public SelfHealingSupervisor getActiveSupervisor() {
+        return activeSupervisor;
     }
 
     public OrchestrationResult execute(
@@ -186,6 +205,9 @@ public final class OrchestrationEngine {
             cb.onFailed(err);
             return emptyError(options.mode(), userPrompt, err, 0);
         }
+
+        this.activeSupervisor = new SelfHealingSupervisor(
+                this.clients, this.maxSelfHealSameProviderAttempts, this.selfHealBackoffMs);
 
         List<StageResult> stages = Collections.synchronizedList(new ArrayList<>());
         String contextBlock = fullContextBlock(options);
@@ -304,6 +326,9 @@ public final class OrchestrationEngine {
             cb.onFailed(err);
             return emptyError(options.mode(), originalTaskPrompt == null ? "" : originalTaskPrompt, err, 0);
         }
+
+        this.activeSupervisor = new SelfHealingSupervisor(
+                this.clients, this.maxSelfHealSameProviderAttempts, this.selfHealBackoffMs);
 
         List<StageResult> stages = Collections.synchronizedList(new ArrayList<>());
         ModelClient coder = resolveClient(options.roles().getCoder(), "Approved Coder", cb);
@@ -999,18 +1024,6 @@ public final class OrchestrationEngine {
             Consumer<ModelProgressEvent> progressListener
     ) {
         cb.onStageStarted(stageId, stageName, client.getProviderType(), client.getModelId());
-        if (progressListener != null && !(client instanceof CliModelClient)) {
-            try {
-                progressListener.accept(ModelProgressEvent.of(
-                        ModelProgressEvent.Kind.CONNECTED,
-                        "Requesting code changes from " + client.getProviderType().getShortName()
-                                + " (" + client.getModelId() + ")...",
-                        "",
-                        0L
-                ));
-            } catch (Throwable ignored) {
-            }
-        }
         ModelRequest req = new ModelRequest(
                 systemPrompt,
                 userPrompt,
@@ -1022,15 +1035,41 @@ public final class OrchestrationEngine {
                 allowDirectWorkspaceEdits,
                 progressListener
         );
-        ModelResponse resp = client.generate(req, cancel);
+
+        SelfHealingSupervisor sup = this.activeSupervisor;
+        if (sup == null) {
+            sup = new SelfHealingSupervisor(this.clients, this.maxSelfHealSameProviderAttempts, this.selfHealBackoffMs);
+            this.activeSupervisor = sup;
+        }
+        boolean allowPeerFailover = options.mode() != OrchestrationMode.SIDE_BY_SIDE;
+        SelfHealingSupervisor.SupervisedOutcome supervised = sup.executeSupervised(
+                stageId,
+                stageName,
+                client,
+                req,
+                allowPeerFailover,
+                cb,
+                progressListener,
+                cancel
+        );
+
+        ModelResponse resp = supervised.response();
         String verdict = resp.success() ? parseVerdict(resp.content()) : "";
         StageResult.Status status = resp.success() ? StageResult.Status.COMPLETED : StageResult.Status.FAILED;
+
+        String effectiveRoleDesc = roleDescription;
+        if (supervised.failedOver()) {
+            effectiveRoleDesc = roleDescription + " [Self-healed via " + supervised.effectiveProvider().getShortName() + "]";
+        } else if (supervised.selfHealed()) {
+            effectiveRoleDesc = roleDescription + " [Self-healed on retry " + supervised.attemptsUsed() + "]";
+        }
+
         StageResult result = new StageResult(
                 stageId,
                 stageName,
-                roleDescription,
-                client.getProviderType(),
-                resp.modelId().isBlank() ? client.getModelId() : resp.modelId(),
+                effectiveRoleDesc,
+                supervised.effectiveProvider(),
+                supervised.effectiveModelId(),
                 status,
                 resp,
                 verdict

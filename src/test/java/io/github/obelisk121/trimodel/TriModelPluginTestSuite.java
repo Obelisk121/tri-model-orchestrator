@@ -3,6 +3,7 @@ package io.github.obelisk121.trimodel;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.obelisk121.trimodel.app.GitWorktreeService;
+import io.github.obelisk121.trimodel.app.SessionHistoryStore;
 import io.github.obelisk121.trimodel.app.SshMountService;
 import io.github.obelisk121.trimodel.app.StudioConfigStore;
 import io.github.obelisk121.trimodel.app.StudioWorkspaceService;
@@ -10,6 +11,7 @@ import io.github.obelisk121.trimodel.app.TriModelStudioServer;
 import io.github.obelisk121.trimodel.app.desktop.CoderExecutionVisualizerPanel;
 import io.github.obelisk121.trimodel.app.desktop.DesktopMarkdownRenderer;
 import io.github.obelisk121.trimodel.app.desktop.DesktopTheme;
+import io.github.obelisk121.trimodel.app.desktop.FlightDeckMonitorPanel;
 import io.github.obelisk121.trimodel.app.desktop.TriModelDesktopFrame;
 import io.github.obelisk121.trimodel.auth.OAuthPkceService;
 import io.github.obelisk121.trimodel.auth.OAuthSessionStore;
@@ -33,6 +35,7 @@ import io.github.obelisk121.trimodel.model.RoleAssignment;
 import io.github.obelisk121.trimodel.orchestration.CodeChangeExtractor;
 import io.github.obelisk121.trimodel.orchestration.OrchestrationEngine;
 import io.github.obelisk121.trimodel.orchestration.PromptTemplates;
+import io.github.obelisk121.trimodel.orchestration.SelfHealingSupervisor;
 import io.github.obelisk121.trimodel.provider.ChatGptClient;
 import io.github.obelisk121.trimodel.provider.ClaudeClient;
 import io.github.obelisk121.trimodel.provider.CliModelClient;
@@ -98,6 +101,7 @@ public final class TriModelPluginTestSuite {
         runTest("SSH Remote Directory Mount (tar guards, saved profiles, live sshd browse/mount/apply/undo/sync)", TriModelPluginTestSuite::testSshRemoteMountBrowseSyncWriteThroughApplyAndUndo);
         runTest("Approve Output -> Coder Live Execution & File-Change Visualizer (gate, post-run & GUI)", TriModelPluginTestSuite::testApproveOutputAndCoderLiveChangesVisualizer);
         runTest("Claude stream-json Live Progress, Git Worktree Isolation & File Explorer GUI (Light & Dark)", TriModelPluginTestSuite::testClaudeStreamJsonProgressAndGitWorktreeExplorer);
+        runTest("Request Delivery/ACK, Startup-Stall Watchdog, Self-Healing Supervisor & Persistent Chat History", TriModelPluginTestSuite::testPersistentChatHistoryStallWatchdogAndSelfHealingFailover);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -2735,6 +2739,418 @@ public final class TriModelPluginTestSuite {
                     "Main checkout updated after Apply Worktree -> Main");
 
             javax.swing.SwingUtilities.invokeAndWait(() -> holder[0].dispose());
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testPersistentChatHistoryStallWatchdogAndSelfHealingFailover() throws Exception {
+        Path tempRoot = Files.createTempDirectory("trimodel-selfheal-history-");
+        Path wsDir = Files.createDirectories(tempRoot.resolve("waypost"));
+        Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+        Files.createDirectories(wsDir.resolve("src"));
+        Files.writeString(
+                wsDir.resolve("src/waypost_router.ts"),
+                "export function resolveRoute(url: string): string {\n  return url.split('?')[0] || '/';\n}\n",
+                StandardCharsets.UTF_8
+        );
+
+        try {
+            // 1. Subprocess Request Delivery, First-Byte ACK & Startup-Stall Watchdog
+            String pyBin = CliModelClient.resolveExecutable("python3");
+            if (pyBin != null) {
+                List<ModelProgressEvent> stallEvents = java.util.Collections.synchronizedList(new ArrayList<>());
+                CliModelClient wedgedCli = new CliModelClient(
+                        ModelProviderType.CLAUDE,
+                        pyBin,
+                        "-c \"import sys, time; sys.stdin.read(); time.sleep(10)\"",
+                        "cli:wedged-test"
+                ).withStartupAckTimeoutSeconds(1);
+
+                long t0 = System.currentTimeMillis();
+                ModelResponse stallResp = wedgedCli.generate(new ModelRequest(
+                        "Sys",
+                        "Audit waypost",
+                        List.of(),
+                        1024,
+                        30,
+                        "",
+                        List.of(),
+                        false,
+                        stallEvents::add
+                ), () -> false);
+                long elapsedStallMs = System.currentTimeMillis() - t0;
+
+                assertTrue(!stallResp.success(), "Silent wedged subprocess fails fast via startup-stall watchdog");
+                assertTrue(stallResp.errorMessage().contains("startup stalled"),
+                        "Error explains 0-byte startup stall: " + stallResp.errorMessage());
+                assertTrue(elapsedStallMs < 6_000L,
+                        "Startup-stall watchdog aborted wedged subprocess in ~1s instead of 30s+: " + elapsedStallMs + "ms");
+                assertTrue(stallEvents.stream().anyMatch(e -> e.kind() == ModelProgressEvent.Kind.DELIVERED),
+                        "DELIVERED event emitted immediately after stdin flush");
+                assertTrue(stallEvents.stream().noneMatch(e -> e.kind() == ModelProgressEvent.Kind.ACKNOWLEDGED),
+                        "Silent wedged subprocess never emitted ACKNOWLEDGED");
+
+                List<ModelProgressEvent> ackEvents = java.util.Collections.synchronizedList(new ArrayList<>());
+                CliModelClient healthyCli = new CliModelClient(
+                        ModelProviderType.CHATGPT,
+                        pyBin,
+                        "-c \"import sys; _=sys.stdin.read(); sys.stdout.write('VERIFIED_ACK_RESPONSE\\n'); sys.stdout.flush()\"",
+                        "cli:healthy-test"
+                ).withStartupAckTimeoutSeconds(3);
+                ModelResponse ackResp = healthyCli.generate(new ModelRequest(
+                        "Sys", "Ping", List.of(), 512, 15, "", List.of(), false, ackEvents::add
+                ), () -> false);
+                assertTrue(ackResp.success() && ackResp.content().contains("VERIFIED_ACK_RESPONSE"),
+                        "Healthy subprocess succeeded: " + ackResp.errorMessage());
+                assertTrue(ackEvents.stream().anyMatch(e -> e.kind() == ModelProgressEvent.Kind.DELIVERED),
+                        "Healthy subprocess emitted DELIVERED");
+                assertTrue(ackEvents.stream().anyMatch(e -> e.kind() == ModelProgressEvent.Kind.ACKNOWLEDGED),
+                        "Healthy subprocess emitted ACKNOWLEDGED on first stdout byte");
+            }
+
+            // 2. Self-Healing Same-Provider Compact Retry (Attaches Pre-Collected Workspace Snapshot Inline!)
+            AtomicInteger flakyClaudeAttempts = new AtomicInteger(0);
+            Map<ModelProviderType, ModelClient> retryClients = new EnumMap<>(ModelProviderType.class);
+            retryClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "cli:claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    int attempt = flakyClaudeAttempts.incrementAndGet();
+                    if (attempt == 1) {
+                        return ModelResponse.error(ModelProviderType.CLAUDE, "cli:claude",
+                                "CLI 'claude' timed out after 360s.", 120);
+                    }
+                    assertTrue(request.userPrompt().contains("[SELF-HEALING RECOVERY REQUEST]"),
+                            "Attempt 2 receives bounded anti-crawl self-healing header");
+                    assertTrue(request.userPrompt().contains("waypost_router.ts")
+                                    && request.userPrompt().contains("resolveRoute"),
+                            "Attempt 2 automatically attaches compact inline workspace snapshot so CLI doesn't need 20-turn repo crawl");
+                    return ModelResponse.ok(ModelProviderType.CLAUDE, "cli:claude",
+                            "### Self-Healed Audit\n`waypost_router.ts` verified.\nVERDICT: APPROVE", "", 500, 120, 45);
+                }
+            });
+
+            OrchestrationEngine retryEngine = new OrchestrationEngine(retryClients, 2, 10L);
+            OrchestrationEngine.RunOptions retryOpts = new OrchestrationEngine.RunOptions(
+                    OrchestrationMode.SIDE_BY_SIDE,
+                    new RoleAssignment(),
+                    List.of(),
+                    List.of(),
+                    1,
+                    false,
+                    4096,
+                    120,
+                    "",
+                    AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE),
+                    wsDir.toString(),
+                    List.of(wsDir.toString()),
+                    ""
+            );
+            OrchestrationResult retryRes = retryEngine.execute(
+                    "Audit waypost_router.ts", retryOpts, OrchestrationListener.NO_OP, () -> false);
+            assertEquals(2, flakyClaudeAttempts.get(), "Flaky Claude retried once and succeeded on Attempt 2");
+            assertTrue(!retryRes.hasErrors() && retryRes.finalOutput().contains("Self-Healed Audit"),
+                    "Self-healed run completed cleanly without errors");
+            assertTrue(retryRes.stages().get(0).roleDescription().contains("[Self-healed on retry 2]"),
+                    "Stage records self-healing recovery provenance: " + retryRes.stages().get(0).roleDescription());
+
+            // 3. Exact Deep Code Audit Reproduction: Claude Times Out Twice on Lens 1 ->
+            //    Lens 1 Fails Over to Healthy Peer AND Chair Stage Proactively Circuit-Breaks Away From Claude!
+            AtomicInteger deadClaudeCalls = new AtomicInteger(0);
+            Map<ModelProviderType, ModelClient> auditClients = new EnumMap<>(ModelProviderType.class);
+            auditClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "cli:claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    deadClaudeCalls.incrementAndGet();
+                    return ModelResponse.error(ModelProviderType.CLAUDE, "cli:claude",
+                            "CLI 'claude' timed out after 360s.", 50);
+                }
+            });
+            auditClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT,
+                    req -> "### Security & Concurrency Audit\nNo race conditions in `resolveRoute`."));
+            auditClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI,
+                    req -> "### Peer-Recovered Audit / Synthesis\nVerified all 3 audit lenses on `waypost_router.ts`."));
+
+            RoleAssignment claudeChairRoles = new RoleAssignment(
+                    ModelProviderType.GEMINI,
+                    ModelProviderType.CLAUDE,
+                    ModelProviderType.CHATGPT,
+                    ModelProviderType.CLAUDE // Chair explicitly assigned to Claude (just like user's screenshot!)
+            );
+            OrchestrationEngine failoverEngine = new OrchestrationEngine(auditClients, 2, 10L);
+            OrchestrationEngine.RunOptions deepAuditOpts = new OrchestrationEngine.RunOptions(
+                    OrchestrationMode.DEEP_ANALYSIS,
+                    claudeChairRoles,
+                    List.of(),
+                    List.of(),
+                    1,
+                    false,
+                    4096,
+                    120,
+                    "",
+                    AgentSkillConfig.forPreset(AgentSkillConfig.Preset.INDEPENDENT_PRECISE),
+                    wsDir.toString(),
+                    List.of(wsDir.toString()),
+                    ""
+            );
+            OrchestrationResult deepRes = failoverEngine.execute(
+                    "Perform a deep 3-lens code audit of waypost.", deepAuditOpts, OrchestrationListener.NO_OP, () -> false);
+            assertEquals(4, deepRes.stages().size(), "All 3 Deep Audit lenses + Chair Synthesis completed");
+            assertTrue(!deepRes.hasErrors(), "Zero failed stages after healthy-peer failover: " + deepRes.errorSummary());
+            assertEquals(2, deadClaudeCalls.get(),
+                    "Circuit breaker prevented calling wedged Claude on Stage 4 Chair after Lens 1 exhausted its 2 attempts!");
+            assertTrue(failoverEngine.getActiveSupervisor().getDegradedProviders().contains(ModelProviderType.CLAUDE),
+                    "Supervisor marked CLAUDE as degraded in per-run circuit breaker");
+            var chairStage = deepRes.stages().get(3);
+            assertTrue(chairStage.provider() != ModelProviderType.CLAUDE && chairStage.isSuccess(),
+                    "Chair Synthesis automatically routed to healthy peer instead of hanging on Claude");
+
+            // 4. Manual Mid-Flight Stage Self-Heal (triggerManualHeal interrupts slow attempt without cancelling run)
+            AtomicInteger manualHealCalls = new AtomicInteger(0);
+            java.util.concurrent.CountDownLatch attempt1Started = new java.util.concurrent.CountDownLatch(1);
+            Map<ModelProviderType, ModelClient> manualClients = new EnumMap<>(ModelProviderType.class);
+            manualClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "cli:claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    int call = manualHealCalls.incrementAndGet();
+                    if (call == 1) {
+                        attempt1Started.countDown();
+                        long waitEnd = System.currentTimeMillis() + 5_000L;
+                        while (System.currentTimeMillis() < waitEnd) {
+                            if (isCancelled.getAsBoolean()) {
+                                return ModelResponse.error(ModelProviderType.CLAUDE, "cli:claude", "Cancelled", 60);
+                            }
+                            try {
+                                Thread.sleep(20);
+                            } catch (InterruptedException ignored) {
+                                break;
+                            }
+                        }
+                    }
+                    return ModelResponse.ok(ModelProviderType.CLAUDE, "cli:claude",
+                            "Recovered immediately after developer clicked Self-Heal!", "", 200, 80, 15);
+                }
+            });
+            OrchestrationEngine manualEngine = new OrchestrationEngine(manualClients, 2, 0L);
+            Thread triggerThread = new Thread(() -> {
+                try {
+                    if (attempt1Started.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                            && manualEngine.getActiveSupervisor() != null) {
+                        manualEngine.getActiveSupervisor().triggerManualHeal("compare-claude");
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            }, "ManualHealTrigger");
+            triggerThread.setDaemon(true);
+            triggerThread.start();
+
+            OrchestrationResult manualRes = manualEngine.execute(
+                    "Quick check", retryOpts, OrchestrationListener.NO_OP, () -> false);
+            assertEquals(2, manualHealCalls.get(), "Manual self-heal interrupted Attempt 1 and completed Attempt 2");
+            assertTrue(manualRes.finalOutput().contains("Recovered immediately after developer clicked Self-Heal!"),
+                    "Manual self-heal output preserved");
+
+            // 5. Persistent Disk SessionHistoryStore + Full Native Desktop GUI Cross-Restart & Flight-Deck Verification
+            Path directHistFile = cfgDir.resolve("unit-history.json");
+            SessionHistoryStore directStore = new SessionHistoryStore(directHistFile);
+            String runningTurnId = directStore.beginInProgressTurn("Audit auth", OrchestrationMode.DEEP_ANALYSIS, wsDir.toString());
+            assertTrue(runningTurnId.startsWith("turn-"), "beginInProgressTurn persisted active turn ID");
+
+            // Reload from disk simulating abrupt JVM crash -> RUNNING turn normalized to INTERRUPTED
+            SessionHistoryStore crashedReload = new SessionHistoryStore(directHistFile);
+            crashedReload.markStaleRunningTurnsInterrupted();
+            SessionHistoryStore.SavedSession recoveredSess = crashedReload.getOrCreateActiveSession(wsDir.toString());
+            assertEquals("Audit auth", recoveredSess.title, "Session title derived and persisted on disk");
+            assertEquals(1, recoveredSess.turns.size(), "In-progress turn survived simulated crash");
+            assertEquals("INTERRUPTED", recoveredSess.turns.get(0).status, "Stale RUNNING turn marked INTERRUPTED for 1-click Retry");
+
+            if (java.awt.GraphicsEnvironment.isHeadless()) {
+                return;
+            }
+
+            StudioWorkspaceService wsService = new StudioWorkspaceService();
+            StudioConfigStore guiCfgStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), wsDir.toString());
+
+            AtomicInteger guiClaudeAttempts = new AtomicInteger(0);
+            Map<ModelProviderType, ModelClient> guiClients = new EnumMap<>(ModelProviderType.class);
+            guiClients.put(ModelProviderType.CLAUDE, new ModelClient() {
+                @Override
+                public ModelProviderType getProviderType() {
+                    return ModelProviderType.CLAUDE;
+                }
+
+                @Override
+                public String getModelId() {
+                    return "cli:claude";
+                }
+
+                @Override
+                public ModelResponse generate(ModelRequest request, BooleanSupplier isCancelled) {
+                    int attempt = guiClaudeAttempts.incrementAndGet();
+                    if (request.progressListener() != null) {
+                        request.progressListener().accept(ModelProgressEvent.of(
+                                ModelProgressEvent.Kind.DELIVERED,
+                                "Delivered 4.2 KB to Claude (cli:claude)",
+                                "",
+                                0L
+                        ));
+                    }
+                    if (attempt == 1) {
+                        return ModelResponse.error(ModelProviderType.CLAUDE, "cli:claude",
+                                "CLI 'claude' timed out after 360s (startup stalled).", 80);
+                    }
+                    if (request.progressListener() != null) {
+                        request.progressListener().accept(ModelProgressEvent.of(
+                                ModelProgressEvent.Kind.ACKNOWLEDGED,
+                                "Claude session initialized (claude-sonnet-5-5)",
+                                "",
+                                128L
+                        ));
+                        request.progressListener().accept(ModelProgressEvent.withStreamDelta(
+                                ModelProgressEvent.Kind.READING_FILE,
+                                "Reading src/waypost_router.ts",
+                                "src/waypost_router.ts",
+                                "Inspecting `src/waypost_router.ts`...\n",
+                                640L
+                        ));
+                    }
+                    if (attempt >= 3) {
+                        return ModelResponse.ok(ModelProviderType.CLAUDE, "cli:claude",
+                                "## Verified Tri-Model Deep Audit Synthesis\n\nAll 3 lenses verified `src/waypost_router.ts` after automatic self-healing recovery.\n\n### FILE: src/waypost_router.ts\n```typescript\nexport function resolveRoute(url: string): string {\n  const clean = (url || '').trim().split('?')[0];\n  return clean.startsWith('/') ? clean : '/' + clean;\n}\n```",
+                                "Synthesized 3 independent audit lenses", 1100, 260, 95);
+                    }
+                    return ModelResponse.ok(ModelProviderType.CLAUDE, "cli:claude",
+                            "### Correctness & Type Safety Findings\n- [VERIFIED] `resolveRoute` handles query-string splitting safely.",
+                            "Checked empty string and query params", 820, 195, 110);
+                }
+            });
+            guiClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT,
+                    req -> "### Security & Concurrency Findings\n- [VERIFIED] Pure stateless string transformation."));
+            guiClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI,
+                    req -> "### Architecture & Edge-Case Findings\n- [MAJOR] Leading slash should be normalized when `url` omits `/`."));
+
+            final TriModelDesktopFrame[] frame1Holder = new TriModelDesktopFrame[1];
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                TriModelDesktopFrame f1 = new TriModelDesktopFrame(guiCfgStore, wsService, () -> guiClients);
+                f1.setSize(1380, 860);
+                f1.setVisible(true);
+                f1.toggleTheme(); // Light mode first (matching user's MacBook screenshot)
+                f1.setOrchestrationModeForTest(OrchestrationMode.DEEP_ANALYSIS);
+                f1.getPromptAreaForTest().setText("Perform a deep 3-lens code audit of waypost router and normalize leading slashes.");
+                f1.startOrchestrationRun();
+                frame1Holder[0] = f1;
+            });
+
+            long guiDeadline = System.currentTimeMillis() + 12_000L;
+            while (System.currentTimeMillis() < guiDeadline) {
+                final boolean[] done = {false};
+                javax.swing.SwingUtilities.invokeAndWait(() -> done[0] = !frame1Holder[0].isRunningForTest());
+                if (done[0]) break;
+                Thread.sleep(60);
+            }
+
+            final boolean[] flightDeckVisible = {false};
+            final int[] flightDeckRows = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                FlightDeckMonitorPanel fd = frame1Holder[0].getFlightDeckForTest();
+                flightDeckVisible[0] = fd.isVisible();
+                flightDeckRows[0] = fd.getDisplayedStageCountForTest();
+                // Switch to Timeline tab so screenshot showcases Flight-Deck strip + Recovery Provenance + History Switcher!
+                frame1Holder[0].getOutputTabsForTest().setSelectedIndex(1);
+            });
+            assertTrue(flightDeckVisible[0],
+                    "Flight-Deck monitor stays visible after a self-healed run so recovery badges are transparent");
+            assertEquals(4, flightDeckRows[0], "Flight-Deck monitor displays all 4 Deep Audit stages");
+
+            String shotDirProp = System.getProperty("trimodel.screenshot.dir", "").trim();
+            if (!shotDirProp.isEmpty()) {
+                Thread.sleep(150);
+                Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(frame1Holder[0].getRootPane(),
+                                shotDir.resolve("desktop_self_healing_flightdeck_light.png")));
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    frame1Holder[0].toggleTheme(); // Dark mode verification
+                    frame1Holder[0].getOutputTabsForTest().setSelectedIndex(1);
+                });
+                Thread.sleep(150);
+                javax.swing.SwingUtilities.invokeAndWait(() ->
+                        saveComponentSnapshot(frame1Holder[0].getRootPane(),
+                                shotDir.resolve("desktop_self_healing_flightdeck_dark.png")));
+            }
+
+            // Type a new unsent draft prompt, close Frame 1, and launch Frame 2 to prove zero chat/draft loss across restarts!
+            String unsentDraft = "Follow-up draft: add unit tests for query-string edge cases in resolveRoute";
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                frame1Holder[0].getPromptAreaForTest().setText(unsentDraft);
+                frame1Holder[0].dispose();
+            });
+
+            assertTrue(Files.isRegularFile(guiCfgStore.getHistoryFile()),
+                    "chat-sessions.json persisted to disk inside StudioConfigStore directory");
+
+            final TriModelDesktopFrame[] frame2Holder = new TriModelDesktopFrame[1];
+            final String[] restoredDraft = {""};
+            final String[] restoredFinalMd = {""};
+            final int[] restoredTurns = {0};
+            final int[] restoredChanges = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                TriModelDesktopFrame f2 = new TriModelDesktopFrame(guiCfgStore, wsService, () -> guiClients);
+                f2.setSize(1380, 860);
+                restoredDraft[0] = f2.getPromptAreaForTest().getText();
+                restoredFinalMd[0] = f2.getLastFinalMarkdownForTest();
+                restoredTurns[0] = f2.getConversationTurnCountForTest();
+                restoredChanges[0] = f2.getExtractedChangeCountForTest();
+                frame2Holder[0] = f2;
+            });
+
+            assertEquals(unsentDraft, restoredDraft[0],
+                    "Reopened desktop app restored unsent draft prompt automatically");
+            assertEquals(1, restoredTurns[0],
+                    "Reopened desktop app restored multi-turn conversation history count (1 turn)");
+            assertTrue(restoredFinalMd[0].contains("Verified Tri-Model Deep Audit Synthesis"),
+                    "Reopened desktop app restored Final Synthesis markdown from disk");
+            assertEquals(1, restoredChanges[0],
+                    "Reopened desktop app restored extracted Code Changes & Diff entries from disk");
+
+            javax.swing.SwingUtilities.invokeAndWait(() -> frame2Holder[0].dispose());
         } finally {
             try (var walk = Files.walk(tempRoot)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {

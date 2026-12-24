@@ -7,6 +7,15 @@ public interface OrchestrationListener {
     default void onStageStarted(String stageId, String stageName, ModelProviderType provider, String modelId) {
     }
 
+    default void onStageProgress(
+            String stageId,
+            String stageName,
+            ModelProviderType provider,
+            String modelId,
+            ModelProgressEvent event
+    ) {
+    }
+
     default void onStageCompleted(StageResult stageResult) {
     }
 

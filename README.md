@@ -37,9 +37,15 @@ Click **`SSH Mount...`** in the top header (or **File → Mount Remote Directory
   - **Native `sshfs` FUSE Mount:** Mounts `user@host:/path` directly when `sshfs` (FUSE / macFUSE / WinFsp) is installed.
   - **Zero-FUSE OpenSSH Mirror & Write-Through Sync (works out-of-the-box everywhere):** Uses standard `ssh` to mirror secret-safe source files locally (excluding `.env`/keys/`node_modules`/`.git`) so local CLIs (`claude`, `codex`, `agy`) and unified diffs work at native speed, while **`Apply`** and **`Undo`** atomically write changes and restorations directly back to the remote SSH server.
 
-### Approving Output & Visualizing Live Coder Changes
-- **Post-Run Approval (`✓ Approve → Coder`):** After reviewing any audit, council synthesis, blueprint, or model output, click **`✓ Approve → Coder`** (`Cmd/Ctrl + Shift + G`) to watch the **4-stage visual pipeline** (`1. Plan / Output` → `2. Coder Agent` → `3. Diff & Safety` → `4. Workspace Code`), live execution feed, `[WRITTEN ✓]` / `[STAGED]` file cards, and color-coded unified diffs as the Coder implements and applies changes (with 1-click **`↶ Undo`**).
-- **Mid-Pipeline Approval Gate:** Check **`Pause for Approval Before Coder (Pipeline)`** in the left composer to pause after Stage 1 (`Architecture & Plan`), review or add steering notes in the interactive approval banner, and approve before the Coder modifies any code.
+### Approving Output, Isolated Git Worktrees & File Explorer
+- **Coder & Worktree Workspace (`✓ Send to Coder & Worktree`, `Cmd/Ctrl + Shift + G`):** Displays a live filterable workspace **File Explorer** (with checkboxes to focus specific target files and `[READ]` / `[READING...]` / `[EDITING...]` / `[CHANGED]` badges), a **Live Execution Stream** (`claude --output-format stream-json --verbose`), and color-coded **Unified Diffs**.
+- **Automatic Git Worktree Isolation:** When **`Auto-isolate Coder in new Git Worktree`** is enabled, Coder edits run inside an isolated linked Git worktree branch (`ai/...`) so your main checkout stays 100% clean until you review the diffs and click **`✓ Apply Worktree -> Main`** (with 1-click **`↶ Undo`**).
+- **Mid-Pipeline Approval Gate:** Check **`Pause for Approval Before Coder (Pipeline)`** in the left composer to pause after Stage 1 (`Architecture & Plan`) and approve before the Coder modifies any code.
+
+### Persistent Chat History, Live Request Delivery & Self-Healing Supervisor
+- **Persistent Disk Session & Run History (`~/.tri-model-orchestrator/chat-sessions.json`):** Every session thread, multi-turn context, unsent draft prompt, in-progress stage checkpoint, final synthesis, per-model output, and extracted diff is saved atomically to disk. Switch or create sessions (`HISTORY` → **`+ New`** / **`Delete`**) and browse or **`↻ Retry`** any prior or interrupted run (`RUNS`).
+- **Live Request Delivery & Heartbeat Flight-Deck:** Above the output tabs, every active stage reports real-time delivery verification (`▸ SENDING` → `✓ DELIVERED` → `● ACKED` → `● ACTIVE` → `✓ DONE`), streamed `KB`, and heartbeat freshness (`hb Xs ago`), while partial model output and tool activity stream live inside **`Timeline`** and **`Claude`** / **`ChatGPT`** / **`Gemini`** tabs.
+- **Automatic & Manual Self-Healing (`SelfHealingSupervisor`):** Detects silent CLI startup stalls (`55s` zero-byte watchdog), transient errors, and crawl timeouts; automatically retries with a bounded anti-crawl prompt (pre-attaching a compact workspace snapshot inline), fails over to a verified healthy peer model with per-run circuit breaking, and offers a per-stage **`↻ Self-Heal`** button during execution.
 
 ---
 

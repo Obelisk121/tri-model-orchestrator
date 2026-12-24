@@ -13,11 +13,15 @@ public record ModelProgressEvent(
 ) {
     public enum Kind {
         CONNECTED,
+        DELIVERED,
+        ACKNOWLEDGED,
         THINKING,
         SEARCHING,
         READING_FILE,
         EDITING_FILE,
         WRITING_OUTPUT,
+        SELF_HEALING,
+        FAILOVER,
         HEARTBEAT
     }
 

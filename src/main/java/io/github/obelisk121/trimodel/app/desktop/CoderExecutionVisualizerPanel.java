@@ -1503,6 +1503,10 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
         if (!event.message().isEmpty() && event.kind() != ModelProgressEvent.Kind.HEARTBEAT) {
             String prefix = switch (event.kind()) {
                 case CONNECTED -> "● ";
+                case DELIVERED -> "✓ [Delivered] ";
+                case ACKNOWLEDGED -> "● [ACK] ";
+                case SELF_HEALING -> "↻ [Self-Heal] ";
+                case FAILOVER -> "⇄ [Failover] ";
                 case THINKING -> "◆ [Think] ";
                 case SEARCHING -> "▸ [Search] ";
                 case READING_FILE -> "▸ [Read] ";
@@ -1510,13 +1514,21 @@ public final class CoderExecutionVisualizerPanel extends JPanel {
                 case WRITING_OUTPUT -> "▸ [Stream] ";
                 case HEARTBEAT -> "";
             };
-            liveStatusLabel.setForeground(theme.accentPrimary);
+            liveStatusLabel.setForeground(
+                    (event.kind() == ModelProgressEvent.Kind.SELF_HEALING || event.kind() == ModelProgressEvent.Kind.FAILOVER)
+                            ? theme.statusWarn
+                            : theme.accentPrimary
+            );
             liveStatusLabel.setText(prefix + event.message());
 
             if ((event.kind() == ModelProgressEvent.Kind.READING_FILE
                     || event.kind() == ModelProgressEvent.Kind.EDITING_FILE
                     || event.kind() == ModelProgressEvent.Kind.SEARCHING
-                    || event.kind() == ModelProgressEvent.Kind.CONNECTED)
+                    || event.kind() == ModelProgressEvent.Kind.CONNECTED
+                    || event.kind() == ModelProgressEvent.Kind.DELIVERED
+                    || event.kind() == ModelProgressEvent.Kind.ACKNOWLEDGED
+                    || event.kind() == ModelProgressEvent.Kind.SELF_HEALING
+                    || event.kind() == ModelProgressEvent.Kind.FAILOVER)
                     && !event.message().equals(lastLoggedMilestone)) {
                 lastLoggedMilestone = event.message();
                 appendLog("  " + prefix + event.message());

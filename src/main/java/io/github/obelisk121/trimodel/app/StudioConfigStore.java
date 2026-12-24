@@ -94,6 +94,13 @@ public final class StudioConfigStore implements OrchestratorSettingsView {
         return defaultConfigDir().resolve("worktrees");
     }
 
+    public Path getHistoryFile() {
+        if (configFile != null && configFile.getParent() != null) {
+            return configFile.getParent().toAbsolutePath().normalize().resolve("chat-sessions.json");
+        }
+        return defaultConfigDir().resolve("chat-sessions.json");
+    }
+
     public synchronized void loadFromDisk() {
         if (configFile == null || !Files.isRegularFile(configFile)) {
             ensureDefaults(state);

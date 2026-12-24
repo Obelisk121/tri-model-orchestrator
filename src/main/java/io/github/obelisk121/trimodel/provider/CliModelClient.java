@@ -59,13 +59,15 @@ public final class CliModelClient implements ModelClient {
     public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
     public static final int MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000;
-    private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 120;
+    public static final int DEFAULT_STARTUP_ACK_TIMEOUT_SECONDS = 55;
+    private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 240;
     private static final long PATH_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final String MISSING_EXE_SENTINEL = "__MISSING__";
 
     private static volatile List<String> cachedBinDirectories = null;
     private static volatile long cachedBinDirectoriesNanos = 0L;
     private static final Map<String, String> RESOLVED_EXECUTABLE_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, Boolean> CLAUDE_PARTIAL_MSG_SUPPORT_CACHE = new ConcurrentHashMap<>();
     private static volatile long resolvedExecutableCacheNanos = 0L;
 
     public enum AuthState {
@@ -116,9 +118,10 @@ public final class CliModelClient implements ModelClient {
     private final String argsTemplate;
     private final String selectedModelId;
     private final String modelLabel;
+    private final int customStartupAckTimeoutSeconds;
 
     public CliModelClient(ModelProviderType providerType, String executable, String argsTemplate, String modelLabel) {
-        this(providerType, executable, argsTemplate, "", modelLabel);
+        this(providerType, executable, argsTemplate, "", modelLabel, 0);
     }
 
     public CliModelClient(
@@ -127,6 +130,17 @@ public final class CliModelClient implements ModelClient {
             String argsTemplate,
             String selectedModelId,
             String modelLabel
+    ) {
+        this(providerType, executable, argsTemplate, selectedModelId, modelLabel, 0);
+    }
+
+    public CliModelClient(
+            ModelProviderType providerType,
+            String executable,
+            String argsTemplate,
+            String selectedModelId,
+            String modelLabel,
+            int customStartupAckTimeoutSeconds
     ) {
         this.providerType = providerType;
         this.executable = (executable == null || executable.isBlank())
@@ -139,6 +153,11 @@ public final class CliModelClient implements ModelClient {
             String base = "cli:" + canonicalCliName(this.executable);
             this.modelLabel = isConcreteModelId(this.selectedModelId) ? base + "/" + this.selectedModelId : base;
         }
+        this.customStartupAckTimeoutSeconds = Math.max(0, customStartupAckTimeoutSeconds);
+    }
+
+    public CliModelClient withStartupAckTimeoutSeconds(int seconds) {
+        return new CliModelClient(providerType, executable, argsTemplate, selectedModelId, modelLabel, seconds);
     }
 
     @Override
@@ -173,14 +192,22 @@ public final class CliModelClient implements ModelClient {
         File effectiveWorkDir = resolveWorkingDirectory(request.workingDirectory(), validAuthorizedDirs);
 
         String canonicalExe = canonicalCliName(executable);
-        List<String> parsedArgs = normalizeArgsForExecution(
+        List<String> parsedArgs = new ArrayList<>(normalizeArgsForExecution(
                 providerType,
                 executable,
                 tokenizeArgs(argsTemplate),
                 selectedModelId,
                 validAuthorizedDirs,
                 request.allowDirectWorkspaceEdits()
-        );
+        ));
+        if ("claude".equals(canonicalExe)
+                && "stream-json".equalsIgnoreCase(getFlagValue(parsedArgs, "--output-format"))
+                && !parsedArgs.contains("--include-partial-messages")
+                && supportsClaudePartialMessages(resolvedExe)) {
+            int verboseIdx = parsedArgs.indexOf("--verbose");
+            int insertIdx = verboseIdx >= 0 ? verboseIdx + 1 : parsedArgs.size();
+            parsedArgs.add(insertIdx, "--include-partial-messages");
+        }
         CliExecutionPlan execPlan = prepareProcessArgsAndStdin(canonicalExe, parsedArgs, combinedPrompt);
         command.addAll(execPlan.args());
 
@@ -189,6 +216,7 @@ public final class CliModelClient implements ModelClient {
             pb.directory(effectiveWorkDir);
         }
         enrichPathForGuiApps(pb.environment());
+        sanitizeNonInteractiveCliEnv(pb.environment());
 
         Consumer<ModelProgressEvent> progressListener = request.progressListener();
         String workDirPath = effectiveWorkDir != null ? effectiveWorkDir.getAbsolutePath() : "";
@@ -214,14 +242,30 @@ public final class CliModelClient implements ModelClient {
         StringBuilder stderr = new StringBuilder();
         AtomicLong lastActivityNanos = new AtomicLong(startNanos);
         AtomicLong totalCharsReceived = new AtomicLong(0L);
+        AtomicBoolean acknowledged = new AtomicBoolean(false);
+        AtomicBoolean sawPartialStreamEvents = new AtomicBoolean(false);
+
+        Runnable markAcked = () -> {
+            if (acknowledged.compareAndSet(false, true)) {
+                emitProgressSafe(progressListener, ModelProgressEvent.of(
+                        ModelProgressEvent.Kind.ACKNOWLEDGED,
+                        canonicalExe + " acknowledged request (session active)",
+                        "",
+                        totalCharsReceived.get()
+                ));
+            }
+        };
+
         Thread outThread = startReaderThread(
                 process.getInputStream(),
                 stdout,
                 lastActivityNanos,
                 totalCharsReceived,
+                markAcked,
                 progressListener == null ? null
                         : line -> observeCliStreamLine(
-                        canonicalExe, line, false, workDirPath, totalCharsReceived.get(), progressListener),
+                        canonicalExe, line, false, workDirPath, totalCharsReceived.get(),
+                        sawPartialStreamEvents, progressListener),
                 progressListener
         );
         Thread errThread = startReaderThread(
@@ -229,16 +273,21 @@ public final class CliModelClient implements ModelClient {
                 stderr,
                 lastActivityNanos,
                 totalCharsReceived,
+                markAcked,
                 progressListener == null ? null
                         : line -> observeCliStreamLine(
-                        canonicalExe, line, true, workDirPath, totalCharsReceived.get(), progressListener),
+                        canonicalExe, line, true, workDirPath, totalCharsReceived.get(),
+                        sawPartialStreamEvents, progressListener),
                 null
         );
 
         try {
+            int payloadChars = combinedPrompt.length();
             if (execPlan.stdinPayload() != null) {
+                byte[] stdinBytes = execPlan.stdinPayload().getBytes(StandardCharsets.UTF_8);
+                payloadChars = execPlan.stdinPayload().length();
                 try (OutputStream stdin = process.getOutputStream()) {
-                    stdin.write(execPlan.stdinPayload().getBytes(StandardCharsets.UTF_8));
+                    stdin.write(stdinBytes);
                     stdin.flush();
                 } catch (IOException ignored) {
                 }
@@ -248,12 +297,29 @@ public final class CliModelClient implements ModelClient {
                 } catch (IOException ignored) {
                 }
             }
+            long deliveredNanos = System.nanoTime();
+            emitProgressSafe(progressListener, ModelProgressEvent.of(
+                    ModelProgressEvent.Kind.DELIVERED,
+                    String.format(Locale.US, "Request delivered to %s (%.1f KB) — checking response heartbeat...",
+                            canonicalExe, payloadChars / 1024.0),
+                    "",
+                    0L
+            ));
 
             int baseTimeoutSec = computeEffectiveCliTimeoutSeconds(
                     request.timeoutSeconds(), !validAuthorizedDirs.isEmpty());
             long baseDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(baseTimeoutSec);
-            long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 3L, 900L));
+            long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 3L, 1200L));
             long heartbeatWindowNanos = TimeUnit.SECONDS.toNanos(ACTIVITY_HEARTBEAT_WINDOW_SECONDS);
+
+            boolean enforcesImmediateAck = customStartupAckTimeoutSeconds > 0
+                    || "claude".equals(canonicalExe)
+                    || "agy".equals(canonicalExe)
+                    || "codex".equals(canonicalExe);
+            int startupAckSec = customStartupAckTimeoutSeconds > 0
+                    ? customStartupAckTimeoutSeconds
+                    : Math.min(baseTimeoutSec, DEFAULT_STARTUP_ACK_TIMEOUT_SECONDS);
+            long startupAckDeadlineNanos = deliveredNanos + TimeUnit.SECONDS.toNanos(startupAckSec);
 
             while (process.isAlive()) {
                 if (isCancelled != null && isCancelled.getAsBoolean()) {
@@ -261,6 +327,13 @@ public final class CliModelClient implements ModelClient {
                     return ModelResponse.error(providerType, modelLabel, "Cancelled", elapsedMs(startNanos));
                 }
                 long now = System.nanoTime();
+                if (enforcesImmediateAck && !acknowledged.get() && now > startupAckDeadlineNanos) {
+                    destroyProcessTree(process);
+                    return ModelResponse.error(providerType, modelLabel,
+                            "CLI '" + executable + "' startup stalled (no acknowledgment within "
+                                    + startupAckSec + "s after request delivery)",
+                            elapsedMs(startNanos));
+                }
                 boolean pastBaseDeadline = now > baseDeadlineNanos;
                 boolean recentlyActive = (now - lastActivityNanos.get()) <= heartbeatWindowNanos;
                 if ((pastBaseDeadline && !recentlyActive) || now > hardCeilingNanos) {
@@ -1778,11 +1851,11 @@ public final class CliModelClient implements ModelClient {
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target) {
-        return startReaderThread(stream, target, null, null, null, null);
+        return startReaderThread(stream, target, null, null, null, null, null);
     }
 
     private static Thread startReaderThread(InputStream stream, StringBuilder target, AtomicLong lastActivityNanos) {
-        return startReaderThread(stream, target, lastActivityNanos, null, null, null);
+        return startReaderThread(stream, target, lastActivityNanos, null, null, null, null);
     }
 
     private static Thread startReaderThread(
@@ -1790,20 +1863,31 @@ public final class CliModelClient implements ModelClient {
             StringBuilder target,
             AtomicLong lastActivityNanos,
             AtomicLong totalCharsCounter,
+            Runnable onFirstByteAck,
             Consumer<String> lineObserver,
             Consumer<ModelProgressEvent> heartbeatListener
     ) {
         Thread t = new Thread(() -> {
             StringBuilder lineBuf = lineObserver != null ? new StringBuilder(512) : null;
             long lastHeartbeatNanos = 0L;
+            boolean notifiedFirstByte = false;
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 char[] buf = new char[4096];
                 int n;
                 while ((n = reader.read(buf)) != -1) {
                     target.append(buf, 0, n);
                     long now = System.nanoTime();
-                    if (lastActivityNanos != null && n > 0) {
-                        lastActivityNanos.set(now);
+                    if (n > 0) {
+                        if (lastActivityNanos != null) {
+                            lastActivityNanos.set(now);
+                        }
+                        if (!notifiedFirstByte && onFirstByteAck != null) {
+                            notifiedFirstByte = true;
+                            try {
+                                onFirstByteAck.run();
+                            } catch (Throwable ignored) {
+                            }
+                        }
                     }
                     long totalChars = totalCharsCounter != null ? totalCharsCounter.addAndGet(n) : target.length();
                     if (heartbeatListener != null && now - lastHeartbeatNanos >= TimeUnit.MILLISECONDS.toNanos(450)) {
@@ -1842,6 +1926,36 @@ public final class CliModelClient implements ModelClient {
         return t;
     }
 
+    static void sanitizeNonInteractiveCliEnv(Map<String, String> env) {
+        if (env == null) return;
+        env.remove("CLAUDECODE");
+        env.remove("CLAUDE_CODE_ENTRYPOINT");
+        env.put("CI", "1");
+        env.put("TERM", "dumb");
+        env.put("NO_COLOR", "1");
+        env.put("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        env.put("DISABLE_AUTOUPDATER", "1");
+    }
+
+    static boolean supportsClaudePartialMessages(String resolvedExe) {
+        if (resolvedExe == null || resolvedExe.isBlank()) {
+            return false;
+        }
+        Boolean cached = CLAUDE_PARTIAL_MSG_SUPPORT_CACHE.get(resolvedExe);
+        if (cached != null) {
+            return cached;
+        }
+        boolean supported = false;
+        try {
+            CliCommandResult res = runUtilityCommand(resolvedExe, List.of("--help"), 3, () -> false);
+            String combined = (res.stdout() + "\n" + res.stderr());
+            supported = combined.contains("--include-partial-messages");
+        } catch (Throwable ignored) {
+        }
+        CLAUDE_PARTIAL_MSG_SUPPORT_CACHE.put(resolvedExe, supported);
+        return supported;
+    }
+
     private static void emitProgressSafe(Consumer<ModelProgressEvent> listener, ModelProgressEvent event) {
         if (listener == null || event == null) {
             return;
@@ -1864,6 +1978,18 @@ public final class CliModelClient implements ModelClient {
             long totalChars,
             Consumer<ModelProgressEvent> listener
     ) {
+        observeCliStreamLine(canonicalCli, rawLine, isStderr, workDirPath, totalChars, null, listener);
+    }
+
+    public static void observeCliStreamLine(
+            String canonicalCli,
+            String rawLine,
+            boolean isStderr,
+            String workDirPath,
+            long totalChars,
+            AtomicBoolean sawPartialStreamEvents,
+            Consumer<ModelProgressEvent> listener
+    ) {
         if (listener == null || rawLine == null) {
             return;
         }
@@ -1878,7 +2004,7 @@ public final class CliModelClient implements ModelClient {
                 if (el.isJsonObject()) {
                     JsonObject obj = el.getAsJsonObject();
                     if ("claude".equals(canonicalCli) && obj.has("type")) {
-                        observeClaudeJsonEvent(obj, workDirPath, totalChars, listener);
+                        observeClaudeJsonEvent(obj, workDirPath, totalChars, sawPartialStreamEvents, listener);
                         return;
                     }
                     if ("agy".equals(canonicalCli) && obj.has("event")) {
@@ -1935,6 +2061,7 @@ public final class CliModelClient implements ModelClient {
             JsonObject obj,
             String workDirPath,
             long totalChars,
+            AtomicBoolean sawPartialStreamEvents,
             Consumer<ModelProgressEvent> listener
     ) {
         String type = getJsonString(obj, "type").trim().toLowerCase(Locale.ROOT);
@@ -1942,7 +2069,7 @@ public final class CliModelClient implements ModelClient {
             String model = getJsonString(obj, "model");
             emitProgressSafe(listener, ModelProgressEvent.of(
                     ModelProgressEvent.Kind.CONNECTED,
-                    "Claude session active" + (model.isBlank() ? "" : " (" + model + ")"),
+                    "Claude session initialized" + (model.isBlank() ? "" : " (" + model + ")"),
                     "",
                     totalChars
             ));
@@ -1958,11 +2085,14 @@ public final class CliModelClient implements ModelClient {
                     String bType = getJsonString(block, "type").trim().toLowerCase(Locale.ROOT);
                     if ("thinking".equals(bType)) {
                         String thought = getJsonString(block, "thinking");
+                        boolean alreadyStreamed = sawPartialStreamEvents != null && sawPartialStreamEvents.get();
                         emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
                                 ModelProgressEvent.Kind.THINKING,
-                                thought.isBlank() ? "Thinking through implementation..." : truncateProgress(firstNonEmptyLine(thought), 110),
+                                thought.isBlank() ? "Thinking through analysis..." : truncateProgress(firstNonEmptyLine(thought), 110),
                                 "",
-                                thought.isBlank() ? "" : "[Thinking] " + truncateProgress(thought.replace('\n', ' '), 240) + "\n",
+                                (thought.isBlank() || alreadyStreamed)
+                                        ? ""
+                                        : "[Thinking] " + truncateProgress(thought.replace('\n', ' '), 240) + "\n",
                                 totalChars
                         ));
                     } else if ("tool_use".equals(bType)) {
@@ -2023,11 +2153,12 @@ public final class CliModelClient implements ModelClient {
                                     ));
                                 }
                             }
+                            boolean alreadyStreamed = sawPartialStreamEvents != null && sawPartialStreamEvents.get();
                             emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
                                     ModelProgressEvent.Kind.WRITING_OUTPUT,
                                     lastFile.isEmpty() ? "Writing response..." : "Generated " + lastFile,
                                     lastFile,
-                                    text.endsWith("\n") ? text : (text + "\n"),
+                                    alreadyStreamed ? "" : (text.endsWith("\n") ? text : (text + "\n")),
                                     totalChars
                             ));
                         }
@@ -2044,12 +2175,18 @@ public final class CliModelClient implements ModelClient {
                 if ("text_delta".equals(dType)) {
                     String chunk = getJsonString(delta, "text");
                     if (!chunk.isEmpty()) {
+                        if (sawPartialStreamEvents != null) {
+                            sawPartialStreamEvents.set(true);
+                        }
                         emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
                                 ModelProgressEvent.Kind.WRITING_OUTPUT, "Streaming output...", "", chunk, totalChars));
                     }
                 } else if ("thinking_delta".equals(dType)) {
                     String chunk = getJsonString(delta, "thinking");
                     if (!chunk.isEmpty()) {
+                        if (sawPartialStreamEvents != null) {
+                            sawPartialStreamEvents.set(true);
+                        }
                         emitProgressSafe(listener, ModelProgressEvent.of(
                                 ModelProgressEvent.Kind.THINKING, "Thinking...", "", totalChars));
                     }
