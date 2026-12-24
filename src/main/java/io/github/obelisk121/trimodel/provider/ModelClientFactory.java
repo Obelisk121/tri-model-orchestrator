@@ -7,9 +7,9 @@ import io.github.obelisk121.trimodel.model.ConnectionMode;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.ModelRequest;
 import io.github.obelisk121.trimodel.model.ModelResponse;
+import io.github.obelisk121.trimodel.settings.OrchestratorSettingsView;
 import io.github.obelisk121.trimodel.settings.ProviderConfig;
 import io.github.obelisk121.trimodel.settings.SecretStorageService;
-import io.github.obelisk121.trimodel.settings.TriModelSettings;
 
 import java.util.EnumMap;
 import java.util.Map;
@@ -164,7 +164,7 @@ public final class ModelClientFactory {
         return token.accessToken();
     }
 
-    public static Map<ModelProviderType, ModelClient> createConfiguredClients(TriModelSettings settings) {
+    public static Map<ModelProviderType, ModelClient> createConfiguredClients(OrchestratorSettingsView settings) {
         Map<ModelProviderType, ModelClient> clients = new EnumMap<>(ModelProviderType.class);
         for (ModelProviderType type : ModelProviderType.values()) {
             ProviderConfig cfg = settings.getProviderConfig(type);

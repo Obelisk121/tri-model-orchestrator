@@ -640,9 +640,10 @@ public final class ModelDiscoveryService {
             seen.put(id, model);
             String lower = id.toLowerCase(Locale.ROOT);
             boolean matchesProvider = switch (provider) {
-                case GEMINI -> lower.startsWith("gemini");
-                case CLAUDE -> lower.startsWith("claude");
-                case CHATGPT -> lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4");
+                case GEMINI -> lower.startsWith("gemini") || lower.startsWith("google/") || lower.startsWith("orchestrator");
+                case CLAUDE -> lower.startsWith("claude") || lower.startsWith("anthropic/");
+                case CHATGPT -> lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3")
+                        || lower.startsWith("o4") || lower.startsWith("openai/");
             };
             if (matchesProvider) {
                 primary.add(model);
@@ -755,6 +756,16 @@ public final class ModelDiscoveryService {
                 || lower.startsWith("imagen")
                 || lower.startsWith("veo")
                 || lower.startsWith("lyria")
+                || lower.startsWith("genie")
+                || lower.contains("nano-banana")
+                || lower.endsWith("-image")
+                || lower.contains("-image-")
+                || lower.startsWith("gemini-omni-")
+                || lower.contains("-omni-")
+                || lower.contains("decision-")
+                || lower.contains("-live")
+                || lower.contains("native-audio")
+                || lower.contains("robotics")
                 || lower.contains("-tts")
                 || lower.contains("transcribe")
                 || lower.contains("image-generation");
@@ -782,6 +793,9 @@ public final class ModelDiscoveryService {
     }
 
     private static int[] extractMajorMinor(String id) {
+        if (id != null && id.toLowerCase(Locale.ROOT).startsWith("gemini-helium")) {
+            return new int[]{4, 0};
+        }
         Matcher m = VERSION_NUMBER_PATTERN.matcher(id);
         if (m.find()) {
             int major = parseIntSafe(m.group(1));

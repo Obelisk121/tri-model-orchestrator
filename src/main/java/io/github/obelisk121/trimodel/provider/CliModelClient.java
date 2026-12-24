@@ -1,8 +1,10 @@
 package io.github.obelisk121.trimodel.provider;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.intellij.ide.BrowserUtil;
+import io.github.obelisk121.trimodel.auth.BrowserOpener;
 import io.github.obelisk121.trimodel.model.ChatMessage;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
 import io.github.obelisk121.trimodel.model.ModelRequest;
@@ -20,6 +22,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -40,12 +43,15 @@ import java.util.regex.Pattern;
  * and live-selected model flags, checks authentication status, and runs browser sign-in/sign-out.
  */
 public final class CliModelClient implements ModelClient {
+    private static final Gson GSON = new Gson();
     private static final Pattern URL_PATTERN = Pattern.compile("https://[^\\s\"'<>\\])]+");
-    private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[;?\\d]*[ -/]*[@-~]|\\u001B\\][^\\u0007]*\\u0007");
+    private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile(
+            "\\u001B\\[[;?\\d]*[ -/]*[@-~]|\\u001B\\](?:[^\\u0007\\u001B]|\\u001B[^\\\\])*(?:\\u0007|\\u001B\\\\)");
     public static final String CLAUDE_READONLY_ALLOWED_TOOLS =
             "Read,Glob,Grep,Bash(ls *),Bash(find *),Bash(git status *),Bash(git diff *),Bash(git log *)";
     public static final String CLAUDE_DISALLOWED_WRITE_TOOLS = "Write,Edit,NotebookEdit";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
+    public static final int MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000;
     private static final int ACTIVITY_HEARTBEAT_WINDOW_SECONDS = 120;
     private static final long PATH_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final String MISSING_EXE_SENTINEL = "__MISSING__";
@@ -75,12 +81,27 @@ public final class CliModelClient implements ModelClient {
     ) {
     }
 
+    public record CliExecutionPlan(
+            List<String> args,
+            String stdinPayload
+    ) {
+    }
+
     public record ParsedCliOutput(
             String content,
+            String thinking,
             long inputTokens,
             long outputTokens,
             String errorMessage
     ) {
+        public ParsedCliOutput {
+            content = content == null ? "" : content;
+            thinking = thinking == null ? "" : thinking;
+        }
+
+        public ParsedCliOutput(String content, long inputTokens, long outputTokens, String errorMessage) {
+            this(content, "", inputTokens, outputTokens, errorMessage);
+        }
     }
 
     private final ModelProviderType providerType;
@@ -144,17 +165,11 @@ public final class CliModelClient implements ModelClient {
         List<String> validAuthorizedDirs = resolveExistingDirectories(request.authorizedDirectories());
         File effectiveWorkDir = resolveWorkingDirectory(request.workingDirectory(), validAuthorizedDirs);
 
+        String canonicalExe = canonicalCliName(executable);
         List<String> parsedArgs = normalizeArgsForExecution(
                 providerType, executable, tokenizeArgs(argsTemplate), selectedModelId, validAuthorizedDirs);
-        boolean promptInjectedViaArg = false;
-        for (String token : parsedArgs) {
-            if (token.contains("{prompt}")) {
-                command.add(token.replace("{prompt}", combinedPrompt));
-                promptInjectedViaArg = true;
-            } else {
-                command.add(token);
-            }
-        }
+        CliExecutionPlan execPlan = prepareProcessArgsAndStdin(canonicalExe, parsedArgs, combinedPrompt);
+        command.addAll(execPlan.args());
 
         ProcessBuilder pb = new ProcessBuilder(command);
         if (effectiveWorkDir != null && effectiveWorkDir.isDirectory()) {
@@ -178,9 +193,9 @@ public final class CliModelClient implements ModelClient {
         Thread errThread = startReaderThread(process.getErrorStream(), stderr, lastActivityNanos);
 
         try {
-            if (!promptInjectedViaArg) {
+            if (execPlan.stdinPayload() != null) {
                 try (OutputStream stdin = process.getOutputStream()) {
-                    stdin.write(combinedPrompt.getBytes(StandardCharsets.UTF_8));
+                    stdin.write(execPlan.stdinPayload().getBytes(StandardCharsets.UTF_8));
                     stdin.flush();
                 } catch (IOException ignored) {
                 }
@@ -196,7 +211,6 @@ public final class CliModelClient implements ModelClient {
             long baseDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(baseTimeoutSec);
             long hardCeilingNanos = startNanos + TimeUnit.SECONDS.toNanos(Math.max(baseTimeoutSec * 3L, 900L));
             long heartbeatWindowNanos = TimeUnit.SECONDS.toNanos(ACTIVITY_HEARTBEAT_WINDOW_SECONDS);
-            String canonicalExe = canonicalCliName(executable);
 
             while (process.isAlive()) {
                 if (isCancelled != null && isCancelled.getAsBoolean()) {
@@ -218,7 +232,7 @@ public final class CliModelClient implements ModelClient {
                                 modelLabel,
                                 partialOut + "\n\n> *[Note: CLI reached time limit after "
                                         + (elapsedMs(startNanos) / 1000) + "s; showing partial output captured so far.]*",
-                                "",
+                                partialParsed.thinking(),
                                 partialParsed.inputTokens(),
                                 partialParsed.outputTokens(),
                                 elapsedMs(startNanos)
@@ -268,7 +282,7 @@ public final class CliModelClient implements ModelClient {
                     providerType,
                     modelLabel,
                     outputText,
-                    "",
+                    parsed.thinking(),
                     parsed.inputTokens(),
                     parsed.outputTokens(),
                     elapsedMs(startNanos)
@@ -278,6 +292,82 @@ public final class CliModelClient implements ModelClient {
             destroyProcessTree(process);
             return ModelResponse.error(providerType, modelLabel, "Interrupted", elapsedMs(startNanos));
         }
+    }
+
+    /**
+     * Prepares process arguments and optional stdin payload.
+     * For Antigravity (agy), when a multi-file or multi-agent handoff prompt exceeds MAX_SAFE_AGY_CLI_ARG_CHARS
+     * (or --input-format stream-json is requested), switches from -p "{prompt}" to --input-format stream-json
+     * + --output-format stream-json and streams the user message via stdin NDJSON to avoid Windows CreateProcess
+     * 32KB and POSIX MAX_ARG_STRLEN 128KB command-line errors.
+     */
+    public static CliExecutionPlan prepareProcessArgsAndStdin(
+            String canonicalCli,
+            List<String> normalizedArgs,
+            String combinedPrompt
+    ) {
+        String prompt = combinedPrompt == null ? "" : combinedPrompt;
+        List<String> args = normalizedArgs == null ? List.of() : normalizedArgs;
+
+        if ("agy".equals(canonicalCli)) {
+            String existingInputFormat = getFlagValue(args, "--input-format");
+            boolean streamStdin = "stream-json".equalsIgnoreCase(existingInputFormat)
+                    || prompt.length() > MAX_SAFE_AGY_CLI_ARG_CHARS;
+            if (streamStdin) {
+                List<String> streamArgs = new ArrayList<>();
+                for (int i = 0; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("-p".equals(tok) || "--print".equals(tok) || "--prompt".equals(tok)) {
+                        if (i + 1 < args.size() && args.get(i + 1).contains("{prompt}")) {
+                            i++;
+                        }
+                        continue;
+                    }
+                    if (tok.startsWith("--prompt=") || tok.startsWith("--print=") || tok.contains("{prompt}")) {
+                        continue;
+                    }
+                    if ("--output-format".equals(tok) && i + 1 < args.size()) {
+                        streamArgs.add("--output-format");
+                        streamArgs.add("stream-json");
+                        i++;
+                        continue;
+                    }
+                    if (tok.startsWith("--output-format=")) {
+                        streamArgs.add("--output-format=stream-json");
+                        continue;
+                    }
+                    streamArgs.add(tok);
+                }
+                if (!containsFlag(streamArgs, "--output-format")) {
+                    streamArgs.add(0, "stream-json");
+                    streamArgs.add(0, "--output-format");
+                }
+                if (!containsFlag(streamArgs, "--input-format")) {
+                    int fmtIdx = streamArgs.indexOf("--output-format");
+                    int insertAt = (fmtIdx >= 0 && fmtIdx + 2 <= streamArgs.size()) ? fmtIdx + 2 : 0;
+                    streamArgs.add(insertAt, "--input-format");
+                    streamArgs.add(insertAt + 1, "stream-json");
+                }
+                JsonObject userEvent = new JsonObject();
+                userEvent.addProperty("event", "user");
+                JsonObject message = new JsonObject();
+                message.addProperty("content", prompt);
+                userEvent.add("message", message);
+                return new CliExecutionPlan(streamArgs, GSON.toJson(userEvent) + "\n");
+            }
+        }
+
+        List<String> finalArgs = new ArrayList<>(args.size());
+        boolean injectedViaArg = false;
+        for (String token : args) {
+            if (token.contains("{prompt}")) {
+                finalArgs.add(token.replace("{prompt}", prompt));
+                injectedViaArg = true;
+            } else {
+                finalArgs.add(token);
+            }
+        }
+        return new CliExecutionPlan(finalArgs, injectedViaArg ? null : prompt);
     }
 
     /**
@@ -657,7 +747,7 @@ public final class CliModelClient implements ModelClient {
                                 && openedBrowser.compareAndSet(false, true)) {
                             status.accept("Opening browser to complete " + type.getShortName() + " sign-in...");
                             try {
-                                BrowserUtil.browse(authUrl);
+                                BrowserOpener.open(authUrl);
                             } catch (Throwable ignored) {
                             }
                         }
@@ -868,16 +958,18 @@ public final class CliModelClient implements ModelClient {
         }
 
         if ("agy".equals(canonical)) {
-            // Antigravity CLI uses -p "{prompt}" (rejects -o and empty -p "").
+            // Antigravity CLI uses -p "{prompt}" (or --input-format stream-json over stdin for large prompts)
+            // and rejects -o and empty -p "".
             // Note: agy model slugs already encode their effort tier (e.g. gemini-4-neon-high, gemini-4-neon-medium),
             // so --effort MUST NOT be combined with --model (agy rejects "--model <m> --effort <e>" with exit code 1).
-            // For workspace runs (!cleanDirs.isEmpty()), use --output-format stream-json so every tool/thought step
-            // streams NDJSON heartbeats to stdout (preventing silent stdout timeout kills).
+            // Default all agy runs to --output-format stream-json so every thought/tool/response step streams NDJSON
+            // heartbeats to stdout, reports token usage, and separates thinking summaries cleanly.
             boolean hasPromptPlaceholder = out.stream().anyMatch(t -> t.contains("{prompt}"));
-            if (out.isEmpty() || !hasPromptPlaceholder) {
+            boolean hasStreamJsonInput = "stream-json".equalsIgnoreCase(getFlagValue(out, "--input-format"));
+            if (out.isEmpty() || (!hasPromptPlaceholder && !hasStreamJsonInput)) {
                 List<String> agyArgs = new ArrayList<>();
                 agyArgs.add("--output-format");
-                agyArgs.add(cleanDirs.isEmpty() ? "text" : "stream-json");
+                agyArgs.add("stream-json");
                 agyArgs.add("--disable-slash-commands");
                 if (concreteModel) {
                     agyArgs.add("--model");
@@ -892,19 +984,38 @@ public final class CliModelClient implements ModelClient {
                 return agyArgs;
             }
             for (int i = 0; i < out.size(); i++) {
-                if ("-o".equals(out.get(i))) {
+                String tok = out.get(i);
+                if ("-o".equals(tok)) {
                     out.set(i, "--output-format");
+                } else if (tok.startsWith("-o=")) {
+                    out.set(i, "--output-format=" + tok.substring(3));
                 }
             }
-            if (!cleanDirs.isEmpty()) {
-                for (int i = 0; i < out.size(); i++) {
-                    String tok = out.get(i);
-                    if ("--output-format".equals(tok) && i + 1 < out.size() && "text".equalsIgnoreCase(out.get(i + 1))) {
+            boolean sawOutputFormat = false;
+            for (int i = 0; i < out.size(); i++) {
+                String tok = out.get(i);
+                if ("--output-format".equals(tok)) {
+                    sawOutputFormat = true;
+                    if (i + 1 < out.size() && "text".equalsIgnoreCase(out.get(i + 1))) {
                         out.set(i + 1, "stream-json");
-                    } else if ("--output-format=text".equalsIgnoreCase(tok)) {
+                    }
+                } else if (tok.regionMatches(true, 0, "--output-format=", 0, "--output-format=".length())) {
+                    sawOutputFormat = true;
+                    String fmtVal = tok.substring("--output-format=".length()).trim();
+                    if ("text".equalsIgnoreCase(fmtVal) || fmtVal.isEmpty()) {
                         out.set(i, "--output-format=stream-json");
                     }
                 }
+            }
+            if (!sawOutputFormat) {
+                out.add(0, "stream-json");
+                out.add(0, "--output-format");
+            }
+            if (!out.contains("--disable-slash-commands")) {
+                int slashInsertPos = findAgyFlagInsertIndex(out);
+                out.add(slashInsertPos, "--disable-slash-commands");
+            }
+            if (!cleanDirs.isEmpty()) {
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
                 int insertPos = findAgyFlagInsertIndex(out);
                 for (String dir : cleanDirs) {
@@ -1601,25 +1712,52 @@ public final class CliModelClient implements ModelClient {
 
     public static ParsedCliOutput parseAgyStreamOrTextOutput(String rawStdout) {
         if (rawStdout == null || rawStdout.isBlank()) {
-            return new ParsedCliOutput("", 0L, 0L, null);
+            return new ParsedCliOutput("", "", 0L, 0L, null);
         }
+        String cleaned = stripAnsiAndControl(rawStdout);
+        if (cleaned.isBlank()) {
+            return new ParsedCliOutput("", "", 0L, 0L, null);
+        }
+
         boolean sawAgyEvent = false;
         String finalResponse = "";
-        StringBuilder deltaBuffer = new StringBuilder();
-        int lastTextStepIndex = -1;
+        String finalThinking = "";
+        Map<Integer, StringBuilder> responseStepMap = new LinkedHashMap<>();
+        Map<Integer, StringBuilder> thoughtStepMap = new LinkedHashMap<>();
+        Set<Integer> activeResponseSteps = new LinkedHashSet<>();
+        Set<Integer> activeThoughtSteps = new LinkedHashSet<>();
+        int syntheticStepSeq = -1000;
+
         long stepInputTokens = 0L;
-        long stepOutputTokens = 0L;
+        long accumulatedResetOutputTokens = 0L;
+        long currentSegmentMaxOutputTokens = 0L;
+        long prevSeenStepOutputTokens = 0L;
+        int prevUsageStepIdx = Integer.MIN_VALUE;
+
         long resultInputTokens = 0L;
         long resultOutputTokens = 0L;
         String resultError = null;
 
-        for (String rawLine : rawStdout.split("\\R")) {
+        for (String rawLine : cleaned.split("\\R")) {
             String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (!line.startsWith("{")) {
+                int braceIdx = line.indexOf("{\"");
+                if (braceIdx > 0 && line.endsWith("}")) {
+                    line = line.substring(braceIdx);
+                }
+            }
             if (!line.startsWith("{") || !line.endsWith("}")) {
                 continue;
             }
             try {
-                JsonObject obj = JsonParser.parseString(line).getAsJsonObject();
+                JsonElement parsedEl = JsonParser.parseString(line);
+                if (!parsedEl.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = parsedEl.getAsJsonObject();
                 if (!obj.has("event") || !obj.get("event").isJsonPrimitive()) {
                     continue;
                 }
@@ -1627,39 +1765,76 @@ public final class CliModelClient implements ModelClient {
                 String event = obj.get("event").getAsString();
                 if ("step_update".equals(event) && obj.has("step_update") && obj.get("step_update").isJsonObject()) {
                     JsonObject su = obj.getAsJsonObject("step_update");
-                    String stepType = getJsonString(su, "step_type");
-                    String delta = getJsonString(su, "text_delta");
-                    if (!delta.isEmpty() && !"tool".equalsIgnoreCase(stepType)) {
-                        int stepIdx = (int) getJsonLong(su, "step_index", -1L);
-                        if (deltaBuffer.length() > 0 && stepIdx != lastTextStepIndex && lastTextStepIndex != -1) {
-                            deltaBuffer.append("\n\n");
-                        }
-                        deltaBuffer.append(delta);
-                        lastTextStepIndex = stepIdx;
+                    String stepType = getJsonString(su, "step_type").trim().toLowerCase(Locale.ROOT);
+                    String state = getJsonString(su, "state").trim().toUpperCase(Locale.ROOT);
+                    int rawStepIdx = (int) getJsonLong(su, "step_index", -1L);
+                    int stepIdx = rawStepIdx >= 0 ? rawStepIdx : syntheticStepSeq;
+                    if (rawStepIdx < 0 && "DONE".equals(state)) {
+                        syntheticStepSeq--;
                     }
+
+                    boolean isThought = "thought".equals(stepType)
+                            || "thinking".equals(stepType)
+                            || "reasoning".equals(stepType);
+                    boolean isIgnoredNonResponse = "tool".equals(stepType)
+                            || "tool_call".equals(stepType)
+                            || "tool_result".equals(stepType)
+                            || "subagent".equals(stepType)
+                            || "user".equals(stepType)
+                            || "system".equals(stepType);
+
+                    String delta = getJsonString(su, "text_delta");
+                    if (delta.isEmpty()) {
+                        delta = isThought ? getJsonString(su, "thought") : getJsonString(su, "text");
+                    }
+
+                    if (!delta.isEmpty() && !isIgnoredNonResponse) {
+                        Map<Integer, StringBuilder> targetMap = isThought ? thoughtStepMap : responseStepMap;
+                        Set<Integer> activeSet = isThought ? activeThoughtSteps : activeResponseSteps;
+                        StringBuilder stepBuf = targetMap.computeIfAbsent(stepIdx, k -> new StringBuilder());
+                        appendAgyStepDelta(stepBuf, delta, state, activeSet.contains(stepIdx));
+                        if ("ACTIVE".equals(state)) {
+                            activeSet.add(stepIdx);
+                        }
+                    }
+
                     if (su.has("usage") && su.get("usage").isJsonObject()) {
                         JsonObject usage = su.getAsJsonObject("usage");
-                        stepInputTokens = Math.max(stepInputTokens, getJsonLong(usage, "input_tokens", 0L));
-                        stepOutputTokens += getJsonLong(usage, "output_tokens", 0L);
+                        long uIn = extractAgyUsageInputTokens(usage);
+                        long uOut = extractAgyUsageOutputTokens(usage);
+                        stepInputTokens = Math.max(stepInputTokens, uIn);
+                        if (uOut > 0) {
+                            if (stepIdx != prevUsageStepIdx && prevUsageStepIdx != Integer.MIN_VALUE && uOut < prevSeenStepOutputTokens) {
+                                accumulatedResetOutputTokens += currentSegmentMaxOutputTokens;
+                                currentSegmentMaxOutputTokens = uOut;
+                            } else {
+                                currentSegmentMaxOutputTokens = Math.max(currentSegmentMaxOutputTokens, uOut);
+                            }
+                            prevSeenStepOutputTokens = uOut;
+                            prevUsageStepIdx = stepIdx;
+                        }
                     }
                 } else if ("result".equals(event) && obj.has("result") && obj.get("result").isJsonObject()) {
-                    JsonObject res = obj.getAsJsonObject("result");
-                    String status = getJsonString(res, "status");
-                    String resp = getJsonString(res, "response");
-                    if (!resp.isBlank()) {
-                        finalResponse = resp.trim();
+                    ParsedCliOutput resParsed = parseAgyResultEnvelope(obj.getAsJsonObject("result"));
+                    if (!resParsed.content().isBlank()) {
+                        finalResponse = resParsed.content();
                     }
-                    if (res.has("usage") && res.get("usage").isJsonObject()) {
-                        JsonObject usage = res.getAsJsonObject("usage");
-                        resultInputTokens = getJsonLong(usage, "input_tokens", 0L);
-                        resultOutputTokens = getJsonLong(usage, "output_tokens", 0L);
+                    if (!resParsed.thinking().isBlank()) {
+                        finalThinking = resParsed.thinking();
                     }
-                    if (res.has("error") && !res.get("error").isJsonNull()) {
-                        resultError = res.get("error").isJsonPrimitive()
-                                ? res.get("error").getAsString()
-                                : res.get("error").toString();
-                    } else if (!status.isBlank() && !"SUCCESS".equalsIgnoreCase(status) && finalResponse.isBlank()) {
-                        resultError = "Antigravity CLI finished with status: " + status;
+                    if (resParsed.inputTokens() > 0) {
+                        resultInputTokens = resParsed.inputTokens();
+                    }
+                    if (resParsed.outputTokens() > 0) {
+                        resultOutputTokens = resParsed.outputTokens();
+                    }
+                    if (resParsed.errorMessage() != null && !resParsed.errorMessage().isBlank()) {
+                        resultError = resParsed.errorMessage();
+                    }
+                } else if ("error".equals(event)) {
+                    String err = extractAgyErrorText(obj.has("error") ? obj.get("error") : obj.get("message"));
+                    if (!err.isBlank()) {
+                        resultError = err;
                     }
                 }
             } catch (Exception ignored) {
@@ -1667,12 +1842,206 @@ public final class CliModelClient implements ModelClient {
         }
 
         if (!sawAgyEvent) {
-            return new ParsedCliOutput(rawStdout.trim(), 0L, 0L, null);
+            String trimmed = cleaned.trim();
+            ParsedCliOutput standaloneJson = tryParseStandaloneAgyJsonOutput(trimmed);
+            if (standaloneJson != null) {
+                return standaloneJson;
+            }
+            return new ParsedCliOutput(trimmed, "", 0L, 0L, null);
         }
-        String content = !finalResponse.isBlank() ? finalResponse : deltaBuffer.toString().trim();
+
+        String streamedContent = joinNonBlankStepBuffers(responseStepMap);
+        String streamedThinking = joinNonBlankStepBuffers(thoughtStepMap);
+        String content = !finalResponse.isBlank() ? finalResponse : streamedContent;
+        String thinking = !finalThinking.isBlank() ? finalThinking : streamedThinking;
+        long stepOutputTokens = accumulatedResetOutputTokens + currentSegmentMaxOutputTokens;
         long inTok = resultInputTokens > 0 ? resultInputTokens : stepInputTokens;
         long outTok = resultOutputTokens > 0 ? resultOutputTokens : stepOutputTokens;
-        return new ParsedCliOutput(content, inTok, outTok, resultError);
+        return new ParsedCliOutput(content, thinking, inTok, outTok, resultError);
+    }
+
+    private static void appendAgyStepDelta(
+            StringBuilder stepBuf,
+            String delta,
+            String state,
+            boolean hadActiveChunks
+    ) {
+        if (delta == null || delta.isEmpty()) {
+            return;
+        }
+        if ("DONE".equals(state) && hadActiveChunks && stepBuf.length() > 0) {
+            String existing = stepBuf.toString();
+            if (delta.equals(existing)) {
+                return;
+            }
+            if (existing.length() >= 8 && delta.startsWith(existing)) {
+                stepBuf.setLength(0);
+                stepBuf.append(delta);
+                return;
+            }
+        }
+        stepBuf.append(delta);
+    }
+
+    private static String joinNonBlankStepBuffers(Map<Integer, StringBuilder> stepMap) {
+        if (stepMap.isEmpty()) {
+            return "";
+        }
+        StringBuilder joined = new StringBuilder();
+        for (StringBuilder sb : stepMap.values()) {
+            String part = sb.toString().trim();
+            if (part.isEmpty()) {
+                continue;
+            }
+            if (joined.length() > 0) {
+                joined.append("\n\n");
+            }
+            joined.append(part);
+        }
+        return joined.toString();
+    }
+
+    private static ParsedCliOutput tryParseStandaloneAgyJsonOutput(String trimmed) {
+        if (trimmed == null || trimmed.isEmpty()) {
+            return null;
+        }
+        int firstBrace = trimmed.indexOf('{');
+        int lastBrace = trimmed.lastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) {
+            return null;
+        }
+        String candidate = (firstBrace == 0 && lastBrace == trimmed.length() - 1)
+                ? trimmed
+                : null;
+        if (candidate == null) {
+            return null;
+        }
+        try {
+            JsonElement el = JsonParser.parseString(candidate);
+            if (!el.isJsonObject()) {
+                return null;
+            }
+            JsonObject obj = el.getAsJsonObject();
+            if (obj.has("event") && obj.get("event").isJsonPrimitive()) {
+                String ev = obj.get("event").getAsString();
+                if ("result".equals(ev) && obj.has("result") && obj.get("result").isJsonObject()) {
+                    return parseAgyResultEnvelope(obj.getAsJsonObject("result"));
+                }
+                if ("error".equals(ev)) {
+                    String err = extractAgyErrorText(obj.has("error") ? obj.get("error") : obj.get("message"));
+                    return new ParsedCliOutput("", "", 0L, 0L, err.isBlank() ? "Antigravity CLI error" : err);
+                }
+            }
+            boolean looksLikeAgyEnvelope = obj.has("status") && (
+                    obj.has("response")
+                            || obj.has("structured_output")
+                            || obj.has("error")
+                            || obj.has("usage")
+                            || obj.has("conversation_id")
+                            || obj.has("session_id")
+                            || obj.has("num_turns")
+            );
+            if (looksLikeAgyEnvelope) {
+                return parseAgyResultEnvelope(obj);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static ParsedCliOutput parseAgyResultEnvelope(JsonObject res) {
+        if (res == null) {
+            return new ParsedCliOutput("", "", 0L, 0L, null);
+        }
+        String status = getJsonString(res, "status").trim();
+        String resp = getJsonString(res, "response");
+        if (resp.isBlank()) {
+            resp = getJsonString(res, "output");
+        }
+        if (resp.isBlank() && res.has("structured_output") && !res.get("structured_output").isJsonNull()) {
+            JsonElement structured = res.get("structured_output");
+            resp = structured.isJsonPrimitive() ? structured.getAsString() : GSON.toJson(structured);
+        }
+        String content = resp == null ? "" : resp.trim();
+        String thinking = getJsonString(res, "thinking");
+        if (thinking.isBlank()) {
+            thinking = getJsonString(res, "thought");
+        }
+
+        long inTok = 0L;
+        long outTok = 0L;
+        if (res.has("usage") && res.get("usage").isJsonObject()) {
+            JsonObject usage = res.getAsJsonObject("usage");
+            inTok = extractAgyUsageInputTokens(usage);
+            outTok = extractAgyUsageOutputTokens(usage);
+        }
+
+        String err = null;
+        if (res.has("error") && !res.get("error").isJsonNull()) {
+            String extracted = extractAgyErrorText(res.get("error"));
+            if (!extracted.isBlank()) {
+                err = extracted;
+            }
+        }
+        if (err == null && !status.isBlank()
+                && !"SUCCESS".equalsIgnoreCase(status)
+                && !"COMPLETED".equalsIgnoreCase(status)
+                && !"OK".equalsIgnoreCase(status)
+                && content.isBlank()) {
+            err = "Antigravity CLI finished with status: " + status;
+        }
+        return new ParsedCliOutput(content, thinking == null ? "" : thinking.trim(), inTok, outTok, err);
+    }
+
+    private static long extractAgyUsageInputTokens(JsonObject usage) {
+        long in = getJsonLong(usage, "input_tokens", 0L);
+        if (in <= 0L) {
+            in = getJsonLong(usage, "total_input_tokens", 0L);
+        }
+        if (in <= 0L) {
+            in = getJsonLong(usage, "prompt_tokens", 0L);
+        }
+        return Math.max(0L, in);
+    }
+
+    private static long extractAgyUsageOutputTokens(JsonObject usage) {
+        long out = getJsonLong(usage, "output_tokens", 0L);
+        if (out <= 0L) {
+            out = getJsonLong(usage, "total_output_tokens", 0L);
+        }
+        if (out <= 0L) {
+            out = getJsonLong(usage, "completion_tokens", 0L);
+        }
+        long thought = getJsonLong(usage, "thought_tokens", 0L);
+        if (thought <= 0L) {
+            thought = getJsonLong(usage, "total_thought_tokens", 0L);
+        }
+        return Math.max(0L, out) + Math.max(0L, thought);
+    }
+
+    private static String extractAgyErrorText(JsonElement errEl) {
+        if (errEl == null || errEl.isJsonNull()) {
+            return "";
+        }
+        if (errEl.isJsonPrimitive()) {
+            return errEl.getAsString().trim();
+        }
+        if (errEl.isJsonObject()) {
+            JsonObject obj = errEl.getAsJsonObject();
+            for (String key : List.of("message", "detail", "error", "reason", "status")) {
+                String val = getJsonString(obj, key);
+                if (!val.isBlank()) {
+                    return val.trim();
+                }
+                if (obj.has(key) && obj.get(key).isJsonObject()) {
+                    String nested = extractAgyErrorText(obj.get(key));
+                    if (!nested.isBlank()) {
+                        return nested;
+                    }
+                }
+            }
+        }
+        return errEl.toString();
     }
 
     private static String getJsonString(JsonObject obj, String key) {

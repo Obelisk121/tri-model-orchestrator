@@ -172,6 +172,12 @@ public final class HttpTransport {
         }
         try {
             JsonElement parsed = JsonParser.parseString(body);
+            if (parsed.isJsonArray() && !parsed.getAsJsonArray().isEmpty()) {
+                JsonElement first = parsed.getAsJsonArray().get(0);
+                if (first.isJsonObject()) {
+                    parsed = first;
+                }
+            }
             if (parsed.isJsonObject()) {
                 JsonObject obj = parsed.getAsJsonObject();
                 if (obj.has("error")) {

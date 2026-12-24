@@ -28,7 +28,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
         name = "TriModelOrchestratorSettings",
         storages = @Storage("tri-model-orchestrator.xml")
 )
-public final class TriModelSettings implements PersistentStateComponent<TriModelSettings.State> {
+public final class TriModelSettings implements PersistentStateComponent<TriModelSettings.State>, OrchestratorSettingsView {
 
     private static final int CURRENT_SCHEMA_VERSION = 6;
     public static final int DEFAULT_REQUEST_TIMEOUT_SECONDS = 300;

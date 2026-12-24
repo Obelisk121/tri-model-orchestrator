@@ -3,14 +3,43 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![IDE Compatibility](https://img.shields.io/badge/PyCharm%20%2F%20IntelliJ%20Platform-2024.2%2B-green.svg)](#installation)
 
-Orchestrate **Claude**, **ChatGPT**, and **Gemini** together inside **PyCharm** (and compatible JetBrains IDEs) to write, analyze, review, debate, and apply code under one unified tool window.
+Orchestrate **Claude**, **ChatGPT**, and **Gemini** together — either as a **dedicated standalone Native Desktop Application** (`Tri-Model AI Studio`, with its own native desktop window and **no web browser required**) or inside **PyCharm** (and compatible JetBrains IDEs) — to write, analyze, review, debate, diff, and apply code under one unified workspace.
 
 > **Privacy & Independence Notice:** Your prompts, explicitly attached workspace files, and optional IDE diagnostics are sent **directly** from your machine to your configured AI provider endpoints (Anthropic, OpenAI, Google, custom proxy URL, or local CLI). This project operates **no intermediary backend servers** and collects **zero telemetry**. See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).  
 > *Independent open-source software licensed under Apache 2.0. Not affiliated with or endorsed by JetBrains, Anthropic, OpenAI, or Google.*
 
 ---
 
-## Installation
+## Standalone Native Desktop Application (`Tri-Model AI Studio`)
+
+Run **Tri-Model AI Studio** as its own dedicated desktop GUI application — **no PyCharm and no web browser needed**. It shares 100% of the core orchestration engine and supports installed local CLIs (`claude`, `codex`, `agy`), direct API keys, native OS folder/file dialogs, live stage timelines, color-coded unified diffs, and atomic file apply/undo:
+
+```bash
+# Launch the native desktop application window directly
+./scripts/run-app.sh
+
+# Or build a self-contained native OS desktop app bundle (macOS .app / .dmg, Windows .exe, Linux desktop app)
+./scripts/package-desktop-app.sh
+# On macOS, pass 'dmg' to also build a drag-and-drop installer:
+./scripts/package-desktop-app.sh dmg
+```
+
+You can also double-click or run the standalone desktop JAR directly on any machine with Java 21+:
+```bash
+./scripts/build-app.sh
+java -jar build/distributions/tri-model-studio-1.6.3.jar
+```
+
+### Mounting Remote Directories via SSH
+Click **`SSH Mount...`** in the top header (or **File → Mount Remote Directory via SSH...**, `Cmd/Ctrl + Shift + M`) to mount any remote server directory directly inside the desktop app:
+- **Interactive Remote Folder Browser:** Enter a hostname, IP, or `~/.ssh/config` alias (supports custom port, private key `-i`, ProxyJump `-J`, and optional session-only RAM password/passphrase) and click **`Browse Remote...`** to navigate remote directories with automatic `[repo]` detection.
+- **Dual Cross-Platform Mount Engines:**
+  - **Native `sshfs` FUSE Mount:** Mounts `user@host:/path` directly when `sshfs` (FUSE / macFUSE / WinFsp) is installed.
+  - **Zero-FUSE OpenSSH Mirror & Write-Through Sync (works out-of-the-box everywhere):** Uses standard `ssh` to mirror secret-safe source files locally (excluding `.env`/keys/`node_modules`/`.git`) so local CLIs (`claude`, `codex`, `agy`) and unified diffs work at native speed, while **`Apply`** and **`Undo`** atomically write changes and restorations directly back to the remote SSH server.
+
+---
+
+## PyCharm / JetBrains IDE Installation
 
 **Requirements:** PyCharm `2024.2` or newer (tested on **PyCharm 2026.1.2**, both Community and Professional editions, or any IntelliJ Platform IDE running on JBR 21+).
 

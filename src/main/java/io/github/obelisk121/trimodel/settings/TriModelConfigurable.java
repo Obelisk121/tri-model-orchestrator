@@ -985,7 +985,7 @@ public final class TriModelConfigurable implements SearchableConfigurable {
                         "Reply with exactly: OK",
                         "Connection health check. Reply with OK.",
                         List.of(),
-                        64,
+                        1024,
                         30
                 );
                 ModelResponse resp = client.generate(ping, () -> false);

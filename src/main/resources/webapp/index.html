@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tri-Model AI Studio — Claude, ChatGPT &amp; Gemini Code Orchestrator</title>
+  <meta name="description" content="Local multi-model AI engineering studio orchestrating Anthropic Claude, OpenAI ChatGPT, and Google Gemini with anti-sycophancy verification, live stage timelines, and atomic workspace diffs.">
+  <meta name="trimodel-csrf" content="__TRIMODEL_CSRF_TOKEN__">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Header -->
+    <header class="top-header">
+      <div class="brand-group">
+        <img src="/icon.svg" alt="Tri-Model AI Studio" class="brand-icon">
+        <h1 class="brand-title">Tri-Model AI Studio</h1>
+        <button type="button" id="btn-open-workspace" class="workspace-pill" title="Select local repository or project folder">
+          <span aria-hidden="true">📁</span>
+          <span id="workspace-pill-label" class="workspace-pill-name">Loading workspace...</span>
+        </button>
+      </div>
+
+      <nav class="provider-strip" aria-label="AI Model Providers">
+        <button type="button" id="pill-CLAUDE" class="provider-pill" data-provider="CLAUDE" title="Configure Anthropic Claude">
+          <span class="provider-dot" id="dot-CLAUDE"></span>
+          <span class="provider-pill-name">Claude</span>
+          <span class="provider-pill-meta" id="meta-CLAUDE">Checking...</span>
+        </button>
+        <button type="button" id="pill-CHATGPT" class="provider-pill" data-provider="CHATGPT" title="Configure OpenAI ChatGPT">
+          <span class="provider-dot" id="dot-CHATGPT"></span>
+          <span class="provider-pill-name">ChatGPT</span>
+          <span class="provider-pill-meta" id="meta-CHATGPT">Checking...</span>
+        </button>
+        <button type="button" id="pill-GEMINI" class="provider-pill" data-provider="GEMINI" title="Configure Google Gemini">
+          <span class="provider-dot" id="dot-GEMINI"></span>
+          <span class="provider-pill-name">Gemini</span>
+          <span class="provider-pill-meta" id="meta-GEMINI">Checking...</span>
+        </button>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" id="btn-undo-last" class="btn btn-sm" disabled title="Undo most recent applied file batch">
+          Undo (<span id="undo-count-label">0</span>)
+        </button>
+        <button type="button" id="btn-open-signin" class="btn btn-sm">Sign In</button>
+        <button type="button" id="btn-open-settings" class="btn btn-sm" title="Orchestration &amp; Agent Skills Settings">Settings</button>
+        <button type="button" id="btn-toggle-theme" class="btn btn-sm btn-ghost" title="Switch Dark / Light Theme">Theme</button>
+      </div>
+    </header>
+
+    <!-- Workflow & Role Assignment Bar -->
+    <section class="workflow-bar" aria-label="Orchestration Workflow Controls">
+      <div class="workflow-left">
+        <div class="control-group">
+          <label for="select-mode" class="control-label">Workflow</label>
+          <select id="select-mode" class="select-control"></select>
+        </div>
+        <div class="control-group">
+          <label for="select-skill-preset" class="control-label">Verification Profile</label>
+          <select id="select-skill-preset" class="select-control"></select>
+        </div>
+      </div>
+
+      <div class="workflow-roles" id="role-selectors-bar">
+        <div class="role-chip" id="role-wrap-architect">
+          <span class="control-label">Architect</span>
+          <select id="select-role-architect" class="select-control">
+            <option value="GEMINI">Gemini</option>
+            <option value="CLAUDE">Claude</option>
+            <option value="CHATGPT">ChatGPT</option>
+          </select>
+        </div>
+        <div class="role-chip" id="role-wrap-coder">
+          <span class="control-label">Coder</span>
+          <select id="select-role-coder" class="select-control">
+            <option value="CLAUDE">Claude</option>
+            <option value="CHATGPT">ChatGPT</option>
+            <option value="GEMINI">Gemini</option>
+          </select>
+        </div>
+        <div class="role-chip" id="role-wrap-reviewer">
+          <span class="control-label">Reviewer</span>
+          <select id="select-role-reviewer" class="select-control">
+            <option value="CHATGPT">ChatGPT</option>
+            <option value="CLAUDE">Claude</option>
+            <option value="GEMINI">Gemini</option>
+          </select>
+        </div>
+        <div class="role-chip" id="role-wrap-chair">
+          <span class="control-label">Chair / Finalizer</span>
+          <select id="select-role-chair" class="select-control">
+            <option value="CLAUDE">Claude</option>
+            <option value="CHATGPT">ChatGPT</option>
+            <option value="GEMINI">Gemini</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <main class="studio-main">
+      <!-- Left Composer & Context Pane -->
+      <aside class="composer-pane" aria-label="Task Prompt and Context">
+        <div class="composer-header">
+          <h2 class="section-heading">Task &amp; Workspace Context</h2>
+          <span class="mono" style="font-size:11px;color:var(--text-muted);">⌘/Ctrl + Enter to run</span>
+        </div>
+
+        <div class="template-strip" aria-label="Quick Task Templates">
+          <button type="button" class="template-chip" id="tpl-pipeline" data-template="pipeline">Feature Pipeline</button>
+          <button type="button" class="template-chip" id="tpl-audit" data-template="audit">Deep 3-Lens Audit</button>
+          <button type="button" class="template-chip" id="tpl-bugfix" data-template="bugfix">Iterative Bug Fix</button>
+          <button type="button" class="template-chip" id="tpl-council" data-template="council">Adversarial Council</button>
+          <button type="button" class="template-chip" id="tpl-compare" data-template="compare">Side-by-Side</button>
+        </div>
+
+        <div class="composer-body">
+          <textarea
+            id="prompt-input"
+            class="prompt-textarea"
+            placeholder="Describe what to build, audit, refactor, or debug across Claude, ChatGPT, and Gemini...&#10;&#10;Tip: Attach workspace files below or reference local paths directly."
+          ></textarea>
+
+          <div class="context-toolbar">
+            <label class="checkbox-inline" title="Grant read-only workspace folder context to active CLI/API models">
+              <input type="checkbox" id="check-authorize-workspace" checked>
+              <span>Authorize Workspace Folder</span>
+            </label>
+            <div style="display:flex;gap:6px;">
+              <button type="button" id="btn-attach-files" class="btn btn-sm">+ Attach Files</button>
+              <button type="button" id="btn-paste-snippet" class="btn btn-sm">+ Snippet</button>
+            </div>
+          </div>
+
+          <div id="attachment-chips" class="attachment-list" aria-live="polite"></div>
+        </div>
+
+        <div class="composer-footer">
+          <div class="session-meta">
+            <span id="session-turns-label">Session: 0 turns</span>
+            <button type="button" id="btn-clear-session" class="btn btn-sm btn-ghost">Clear</button>
+          </div>
+          <div class="run-actions">
+            <button type="button" id="btn-stop-run" class="btn btn-danger" style="display:none;">Stop</button>
+            <button type="button" id="btn-run-orchestration" class="btn btn-primary">Run Orchestration</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Results, Timeline & Diff Inspector -->
+      <section class="results-pane" aria-label="Orchestration Output and Code Changes">
+        <div class="status-banner" role="status" aria-live="polite">
+          <div class="status-banner-left">
+            <span id="run-spinner" class="status-spinner" style="display:none;"></span>
+            <span id="status-banner-text" class="status-text">Ready — connect Claude, ChatGPT, or Gemini via Browser Sign-In or API Key.</span>
+          </div>
+          <span id="telemetry-summary" class="telemetry-pill"></span>
+        </div>
+
+        <div class="tabs-bar">
+          <div class="tabs-list" role="tablist">
+            <button type="button" role="tab" id="tab-btn-final" class="tab-btn active" data-tab="final">Final Synthesis</button>
+            <button type="button" role="tab" id="tab-btn-timeline" class="tab-btn" data-tab="timeline">
+              Stage Timeline <span id="badge-stage-count" class="tab-count">0</span>
+            </button>
+            <button type="button" role="tab" id="tab-btn-CLAUDE" class="tab-btn" data-tab="CLAUDE" data-provider="CLAUDE">Claude</button>
+            <button type="button" role="tab" id="tab-btn-CHATGPT" class="tab-btn" data-tab="CHATGPT" data-provider="CHATGPT">ChatGPT</button>
+            <button type="button" role="tab" id="tab-btn-GEMINI" class="tab-btn" data-tab="GEMINI" data-provider="GEMINI">Gemini</button>
+            <button type="button" role="tab" id="tab-btn-changes" class="tab-btn" data-tab="changes">
+              Code Changes &amp; Diff <span id="badge-changes-count" class="tab-count">0</span>
+            </button>
+          </div>
+          <div style="display:flex;gap:6px;padding:4px 0;">
+            <button type="button" id="btn-copy-active-output" class="btn btn-sm btn-ghost">Copy Markdown</button>
+          </div>
+        </div>
+
+        <!-- Tab 1: Final Synthesis -->
+        <div id="panel-final" class="tab-panel active" role="tabpanel">
+          <div id="final-empty-state" class="empty-state">
+            <h2>Multi-Model Engineering Studio</h2>
+            <p>Coordinate Anthropic Claude, OpenAI ChatGPT, and Google Gemini locally with independent anti-sycophancy verification and atomic workspace diffs.</p>
+            <div class="empty-steps">
+              <div class="empty-step">
+                <span class="step-num">1</span>
+                <div><strong>Connect models:</strong> Click <strong>Claude</strong>, <strong>ChatGPT</strong>, or <strong>Gemini</strong> above to use local Browser Sign-In (<code>claude</code>, <code>codex</code>, <code>agy</code>) or paste an API key.</div>
+              </div>
+              <div class="empty-step">
+                <span class="step-num">2</span>
+                <div><strong>Pick workspace &amp; workflow:</strong> Select your local repository folder, attach files, and choose Pipeline, Iterative Dual-Review Loop, Parallel Council, Deep Audit, or Side-by-Side.</div>
+              </div>
+              <div class="empty-step">
+                <span class="step-num">3</span>
+                <div><strong>Inspect diffs &amp; apply:</strong> Watch every stage &amp; reasoning trace stream live, review unified diffs against disk, and apply or undo atomically.</div>
+              </div>
+            </div>
+          </div>
+          <div id="final-markdown-container" class="markdown-body" style="display:none;"></div>
+        </div>
+
+        <!-- Tab 2: Live Stage Timeline -->
+        <div id="panel-timeline" class="tab-panel" role="tabpanel">
+          <div id="timeline-cards" class="timeline-list"></div>
+        </div>
+
+        <!-- Tabs 3-5: Per-Provider Views -->
+        <div id="panel-CLAUDE" class="tab-panel" role="tabpanel">
+          <div id="provider-md-CLAUDE" class="markdown-body"></div>
+        </div>
+        <div id="panel-CHATGPT" class="tab-panel" role="tabpanel">
+          <div id="provider-md-CHATGPT" class="markdown-body"></div>
+        </div>
+        <div id="panel-GEMINI" class="tab-panel" role="tabpanel">
+          <div id="provider-md-GEMINI" class="markdown-body"></div>
+        </div>
+
+        <!-- Tab 6: Proposed Code Changes & Unified Diff Viewer -->
+        <div id="panel-changes" class="tab-panel changes-layout" role="tabpanel">
+          <div class="changes-sidebar">
+            <div class="changes-sidebar-header">
+              <span class="section-heading">Extracted Files</span>
+              <button type="button" id="btn-apply-all-changes" class="btn btn-sm btn-primary" disabled>Apply All</button>
+            </div>
+            <div id="changes-file-list" class="changes-file-list"></div>
+          </div>
+          <div class="changes-inspector">
+            <div class="changes-toolbar">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                <span id="active-change-title" class="mono" style="font-size:12.5px;font-weight:600;">No file selected</span>
+                <span id="active-change-source" class="mono" style="font-size:11px;color:var(--text-muted);"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" id="btn-view-mode-diff" class="btn btn-sm">Unified Diff</button>
+                <button type="button" id="btn-view-mode-code" class="btn btn-sm btn-ghost">Full Proposed File</button>
+                <button type="button" id="btn-copy-change-code" class="btn btn-sm" disabled>Copy Code</button>
+                <button type="button" id="btn-apply-single-change" class="btn btn-sm btn-primary" disabled>Apply File</button>
+              </div>
+            </div>
+            <div id="diff-viewer-container" class="diff-scroll"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal 1: Provider Sign-In & Live Model Discovery -->
+  <div id="modal-provider" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-provider-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-provider-title" class="modal-title">Sign In &amp; Model Configuration</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-provider">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div class="provider-modal-tabs" style="border:none;padding:0;">
+            <button type="button" class="btn btn-sm" id="prov-tab-CLAUDE" data-prov-tab="CLAUDE">Claude</button>
+            <button type="button" class="btn btn-sm" id="prov-tab-CHATGPT" data-prov-tab="CHATGPT">ChatGPT</button>
+            <button type="button" class="btn btn-sm" id="prov-tab-GEMINI" data-prov-tab="GEMINI">Gemini</button>
+          </div>
+          <button type="button" id="btn-auto-detect-all" class="btn btn-sm">Auto-Detect CLIs &amp; Env Keys</button>
+        </div>
+
+        <label class="checkbox-inline">
+          <input type="checkbox" id="prov-enabled-check" checked>
+          <span id="prov-enabled-label">Enable provider for orchestration</span>
+        </label>
+
+        <div class="form-row">
+          <label>Connection Method</label>
+          <div class="mode-radio-cards">
+            <button type="button" class="mode-card-btn" id="conn-card-LOCAL_CLI" data-conn-mode="LOCAL_CLI">
+              <span class="mode-card-title">Browser Sign-In (CLI)</span>
+              <span class="mode-card-sub">Official claude / codex / agy CLI</span>
+            </button>
+            <button type="button" class="mode-card-btn" id="conn-card-REST_API" data-conn-mode="REST_API">
+              <span class="mode-card-title">API Key</span>
+              <span class="mode-card-sub">Direct HTTPS REST API</span>
+            </button>
+            <button type="button" class="mode-card-btn" id="conn-card-OAUTH_BROWSER" data-conn-mode="OAUTH_BROWSER">
+              <span class="mode-card-title">Custom OAuth 2.0</span>
+              <span class="mode-card-sub">Loopback PKCE Client ID</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Local CLI Section -->
+        <div id="conn-section-LOCAL_CLI" class="form-grid">
+          <div class="form-row">
+            <label>Official CLI Status</label>
+            <div id="prov-cli-status-box" class="form-hint"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+              <button type="button" id="btn-cli-signin" class="btn btn-sm btn-primary">Sign In in Browser</button>
+              <button type="button" id="btn-cli-signout" class="btn btn-sm">Sign Out</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="prov-cli-exe">CLI Executable &amp; Arguments</label>
+            <div class="input-row">
+              <input type="text" id="prov-cli-exe" class="input-control mono" placeholder="claude / codex / agy" style="max-width:160px;">
+              <input type="text" id="prov-cli-args" class="input-control mono" placeholder="CLI arguments">
+            </div>
+          </div>
+        </div>
+
+        <!-- REST API Key Section -->
+        <div id="conn-section-REST_API" class="form-grid" style="display:none;">
+          <div class="form-row">
+            <label for="prov-api-key">API Key</label>
+            <div class="input-row">
+              <input type="password" id="prov-api-key" class="input-control mono" placeholder="Paste API key (saved locally with 0600 permissions)">
+              <button type="button" id="btn-clear-api-key" class="btn btn-sm">Clear Key</button>
+              <a id="link-get-api-key" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="text-decoration:none;">Get Key ↗</a>
+            </div>
+            <span id="prov-api-key-hint" class="form-hint"></span>
+          </div>
+          <div class="form-row">
+            <label for="prov-base-url">API Base URL</label>
+            <input type="text" id="prov-base-url" class="input-control mono">
+          </div>
+          <div class="form-row" id="row-openai-style" style="display:none;">
+            <label for="prov-openai-style">OpenAI API Protocol</label>
+            <select id="prov-openai-style" class="select-control">
+              <option value="RESPONSES">Responses API (/v1/responses)</option>
+              <option value="CHAT_COMPLETIONS">Chat Completions (/v1/chat/completions)</option>
+            </select>
+          </div>
+          <div class="form-row" id="row-gemini-style" style="display:none;">
+            <label for="prov-gemini-style">Gemini API Protocol</label>
+            <select id="prov-gemini-style" class="select-control">
+              <option value="INTERACTIONS">Interactions API (/v1beta/interactions)</option>
+              <option value="GENERATE_CONTENT">generateContent (/v1beta/models/...:generateContent)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- OAuth 2.0 PKCE Section -->
+        <div id="conn-section-OAUTH_BROWSER" class="form-grid" style="display:none;">
+          <div class="form-row">
+            <label for="prov-oauth-client-id">OAuth 2.0 Client ID</label>
+            <input type="text" id="prov-oauth-client-id" class="input-control mono" placeholder="Desktop / Loopback OAuth Client ID">
+          </div>
+          <div class="form-row">
+            <label for="prov-oauth-secret">Client Secret (optional)</label>
+            <input type="password" id="prov-oauth-secret" class="input-control mono" placeholder="Optional client secret">
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="btn-oauth-authorize" class="btn btn-sm btn-primary">Authorize in Browser</button>
+            <button type="button" id="btn-oauth-clear" class="btn btn-sm">Sign Out Session</button>
+            <span id="prov-oauth-status" class="form-hint"></span>
+          </div>
+        </div>
+
+        <!-- Live Model Discovery Row -->
+        <div class="form-row">
+          <label for="prov-model-select">Selected Model (Live Discovery)</label>
+          <div class="input-row">
+            <select id="prov-model-select" class="select-control mono"></select>
+            <input type="text" id="prov-model-custom" class="input-control mono" placeholder="Or enter model ID" style="max-width:210px;">
+            <button type="button" id="btn-refresh-models" class="btn btn-sm">Refresh Models</button>
+          </div>
+          <span id="prov-model-source" class="form-hint">Click Refresh Models to fetch live models from your account.</span>
+        </div>
+
+        <div id="prov-test-feedback" class="form-hint" style="min-height:18px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-test-provider" class="btn">Test Connection</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-provider">Cancel</button>
+          <button type="button" id="btn-save-provider" class="btn btn-primary">Save Provider</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Workspace Folder Browser -->
+  <div id="modal-workspace" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-workspace-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-workspace-title" class="modal-title">Select Local Workspace Folder</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-workspace">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="workspace-path-input">Directory Path</label>
+          <div class="input-row">
+            <input type="text" id="workspace-path-input" class="input-control mono" placeholder="/path/to/your/project">
+            <button type="button" id="btn-browse-go" class="btn btn-sm">Browse</button>
+            <button type="button" id="btn-browse-up" class="btn btn-sm">↑ Up</button>
+          </div>
+        </div>
+        <div id="workspace-dir-list" class="picker-list"></div>
+        <span class="form-hint">Secrets (<code>.env</code>, <code>~/.ssh</code>, private keys) are automatically excluded from model snapshots.</span>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-clear-workspace" class="btn btn-sm">Detach Workspace</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-workspace">Cancel</button>
+          <button type="button" id="btn-confirm-workspace" class="btn btn-primary">Use This Folder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Attach Workspace Files -->
+  <div id="modal-files" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-files-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-files-title" class="modal-title">Attach Workspace Files</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-files">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="text" id="file-filter-input" class="input-control mono" placeholder="Filter files by path or extension...">
+        <div id="workspace-files-checklist" class="picker-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span id="files-selected-count" class="form-hint">0 files selected</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-files">Cancel</button>
+          <button type="button" id="btn-confirm-files" class="btn btn-primary">Attach Selected</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 4: Paste Inline Code Snippet -->
+  <div id="modal-snippet" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-snippet-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-snippet-title" class="modal-title">Attach Code or Log Snippet</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-snippet">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="snippet-name-input">Filename / Label</label>
+          <input type="text" id="snippet-name-input" class="input-control mono" placeholder="e.g. service.py or traceback.log">
+        </div>
+        <div class="form-row">
+          <label for="snippet-code-input">Content</label>
+          <textarea id="snippet-code-input" class="prompt-textarea mono" style="min-height:180px;" placeholder="Paste code, diff, or error traceback..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-snippet">Cancel</button>
+          <button type="button" id="btn-confirm-snippet" class="btn btn-primary">Attach Snippet</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 5: Orchestration Defaults & 8 Agent Independence Skills -->
+  <div id="modal-settings" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-settings-title" class="modal-title">Orchestration &amp; Agent Verification Skills</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-settings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;">
+          <div class="form-row">
+            <label for="set-max-rounds">Max Review Rounds (1–4)</label>
+            <input type="number" id="set-max-rounds" class="input-control mono" min="1" max="4" value="2">
+          </div>
+          <div class="form-row">
+            <label for="set-timeout-sec">Stage Timeout (sec)</label>
+            <input type="number" id="set-timeout-sec" class="input-control mono" min="15" max="1800" value="300">
+          </div>
+          <div class="form-row">
+            <label for="set-max-tokens">Max Output Tokens</label>
+            <input type="number" id="set-max-tokens" class="input-control mono" min="512" max="65536" value="8192">
+          </div>
+        </div>
+
+        <label class="checkbox-inline">
+          <input type="checkbox" id="set-cross-critique" checked>
+          <span>Enable Round-2 Peer Cross-Critique in Parallel Council mode</span>
+        </label>
+
+        <div class="form-row">
+          <label>Independent Verification &amp; Anti-Sycophancy Skills</label>
+          <div id="settings-skills-list" class="skills-checklist"></div>
+        </div>
+
+        <div class="form-row">
+          <label for="set-custom-system">Global Project / Coding Instructions (appended to all models)</label>
+          <textarea id="set-custom-system" class="prompt-textarea" style="min-height:90px;" placeholder="Optional team conventions, Python/TypeScript/Java standards, test runner rules..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-settings">Cancel</button>
+          <button type="button" id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

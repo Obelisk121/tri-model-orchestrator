@@ -25,7 +25,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 VERDICT_RE = re.compile(r"(?im)^\s*VERDICT\s*:\s*(APPROVE|REVISE)\b")
 UNRESOLVED_DEFECT_RE = re.compile(r"\[(CRITICAL|MAJOR|DISPUTED)\]")
-ANSI_RE = re.compile(r"\x1b\[[;?\d]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+ANSI_RE = re.compile(r"\x1b\[[;?\d]*[ -/]*[@-~]|\x1b\](?:[^\x07\x1b]|\x1b[^\\])*(?:\x07|\x1b\\)")
+MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000
 FILE_BLOCK_RE = re.compile(
     r"###\s+FILE:\s*([^\r\n`]+?)\s*\r?\n```[a-zA-Z0-9_+-]*\r?\n(.*?)```",
     re.DOTALL,
@@ -193,7 +194,7 @@ def detect_providers(preferred_models: Dict[str, str]) -> Dict[str, ProviderHand
             provider="gemini",
             display_name="Google Gemini",
             transport="api",
-            model=gem_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-pro"),
+            model=gem_model or os.environ.get("GEMINI_MODEL", "gemini-helium"),
             api_key_env=gem_env,
         )
     else:
@@ -276,6 +277,224 @@ def post_https_json(url: str, headers: Dict[str, str], payload: dict, timeout_s:
         return exc.code, err_body
 
 
+def resolve_gemini_max_tokens(model_id: str, requested_max_tokens: int) -> int:
+    lower = (model_id or "").strip().lower().removeprefix("models/")
+    if "nano-banana" in lower or lower.endswith("-image") or "-image-" in lower:
+        return 0
+    requested = requested_max_tokens if requested_max_tokens > 0 else 8192
+    is_reasoning = lower.startswith(("gemini-4", "gemini-helium", "gemini-3", "gemini-2.5")) or "thinking" in lower
+    effective = max(32768, requested) if is_reasoning else requested
+    model_cap = 32768 if ("gemini-4-carbon" in lower or "gemini-4-argon" in lower) else 65536
+    return min(effective, model_cap)
+
+
+def extract_http_error_detail(raw: str) -> str:
+    if not raw or not raw.strip():
+        return ""
+    trimmed = raw.strip()
+    try:
+        parsed = json.loads(trimmed)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                status_text = str(err.get("status") or err.get("type") or "").strip()
+                if msg:
+                    return f"[{status_text}] {msg}" if status_text else msg
+            elif isinstance(err, str) and err.strip():
+                return err.strip()
+            msg = str(parsed.get("message") or "").strip()
+            if msg:
+                return msg
+    except Exception:  # noqa: BLE001
+        pass
+    return trimmed[:400]
+
+
+def _extract_agy_error_text(err_val: object) -> str:
+    if err_val is None:
+        return ""
+    if isinstance(err_val, str):
+        return err_val.strip()
+    if isinstance(err_val, dict):
+        for key in ("message", "detail", "error", "reason", "status"):
+            val = err_val.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, dict):
+                nested = _extract_agy_error_text(val)
+                if nested:
+                    return nested
+    return str(err_val).strip()
+
+
+def _parse_agy_result_envelope(res: dict) -> Tuple[str, str]:
+    status_val = str(res.get("status") or "").strip()
+    resp = res.get("response")
+    if not isinstance(resp, str) or not resp.strip():
+        resp = res.get("output")
+    if (not isinstance(resp, str) or not resp.strip()) and res.get("structured_output") is not None:
+        structured = res.get("structured_output")
+        resp = structured if isinstance(structured, str) else json.dumps(structured)
+    content = resp.strip() if isinstance(resp, str) else ""
+    err_msg = _extract_agy_error_text(res.get("error")) if res.get("error") is not None else ""
+    if not err_msg and status_val and status_val.upper() not in ("SUCCESS", "COMPLETED", "OK") and not content:
+        err_msg = f"Antigravity CLI finished with status: {status_val}"
+    return content, err_msg
+
+
+def parse_agy_output(raw_stdout: str) -> Tuple[str, str]:
+    cleaned = strip_ansi(raw_stdout or "")
+    if not cleaned.strip():
+        return "", ""
+
+    saw_event = False
+    final_response = ""
+    result_error = ""
+    response_steps: Dict[int, str] = {}
+    active_steps: set[int] = set()
+    synthetic_seq = -1000
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            brace_idx = line.find('{"')
+            if brace_idx > 0 and line.endswith("}"):
+                line = line[brace_idx:]
+        if not line.startswith("{") or not line.endswith("}"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("event"), str):
+            continue
+        saw_event = True
+        ev = obj["event"]
+        if ev == "step_update" and isinstance(obj.get("step_update"), dict):
+            su = obj["step_update"]
+            step_type = str(su.get("step_type") or "").strip().lower()
+            state = str(su.get("state") or "").strip().upper()
+            raw_idx = su.get("step_index")
+            step_idx = raw_idx if isinstance(raw_idx, int) and raw_idx >= 0 else synthetic_seq
+            if step_idx < 0 and state == "DONE":
+                synthetic_seq -= 1
+            if step_type in (
+                "thought", "thinking", "reasoning",
+                "tool", "tool_call", "tool_result", "subagent", "user", "system",
+            ):
+                continue
+            delta = su.get("text_delta")
+            if not isinstance(delta, str) or not delta:
+                delta = su.get("text") if isinstance(su.get("text"), str) else ""
+            if delta:
+                existing = response_steps.get(step_idx, "")
+                if state == "DONE" and step_idx in active_steps and existing:
+                    if delta == existing:
+                        pass
+                    elif len(existing) >= 8 and delta.startswith(existing):
+                        response_steps[step_idx] = delta
+                    else:
+                        response_steps[step_idx] = existing + delta
+                else:
+                    response_steps[step_idx] = existing + delta
+                if state == "ACTIVE":
+                    active_steps.add(step_idx)
+        elif ev == "result" and isinstance(obj.get("result"), dict):
+            resp_text, err_text = _parse_agy_result_envelope(obj["result"])
+            if resp_text:
+                final_response = resp_text
+            if err_text:
+                result_error = err_text
+        elif ev == "error":
+            err_text = _extract_agy_error_text(obj.get("error") if "error" in obj else obj.get("message"))
+            if err_text:
+                result_error = err_text
+
+    if not saw_event:
+        trimmed = cleaned.strip()
+        if trimmed.startswith("{") and trimmed.endswith("}"):
+            try:
+                standalone = json.loads(trimmed)
+                if isinstance(standalone, dict):
+                    if isinstance(standalone.get("event"), str):
+                        if standalone["event"] == "result" and isinstance(standalone.get("result"), dict):
+                            return _parse_agy_result_envelope(standalone["result"])
+                        if standalone["event"] == "error":
+                            err_text = _extract_agy_error_text(standalone.get("error") or standalone.get("message"))
+                            return "", err_text or "Antigravity CLI error"
+                    if "status" in standalone and any(
+                        k in standalone for k in ("response", "structured_output", "error", "usage", "conversation_id", "session_id", "num_turns")
+                    ):
+                        return _parse_agy_result_envelope(standalone)
+            except Exception:  # noqa: BLE001
+                pass
+        return trimmed, ""
+
+    streamed = "\n\n".join(part.strip() for part in response_steps.values() if part.strip())
+    return (final_response or streamed), result_error
+
+
+def parse_gemini_generate_content(obj: dict) -> Tuple[bool, str, str]:
+    if not isinstance(obj, dict):
+        return False, "", "Gemini returned malformed non-object JSON payload"
+    if isinstance(obj.get("error"), (dict, str)):
+        err_detail = _extract_agy_error_text(obj["error"])
+        if err_detail:
+            return False, "", f"Gemini API error: {err_detail}"
+
+    candidate_texts: List[str] = []
+    finish_reason = ""
+    for cand in obj.get("candidates") or []:
+        if not isinstance(cand, dict):
+            continue
+        fr = str(cand.get("finishReason") or "").strip()
+        if fr:
+            finish_reason = fr
+        content_obj = cand.get("content")
+        if not isinstance(content_obj, dict):
+            continue
+        chunks: List[str] = []
+        for part in content_obj.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") is True:
+                continue
+            txt = part.get("text")
+            if isinstance(txt, str) and txt:
+                chunks.append(txt)
+        joined_cand = "".join(chunks).strip()
+        if joined_cand:
+            candidate_texts.append(joined_cand)
+
+    full_text = "\n\n".join(candidate_texts).strip()
+    prompt_feedback = obj.get("promptFeedback")
+    block_reason = ""
+    if isinstance(prompt_feedback, dict):
+        block_reason = str(prompt_feedback.get("blockReason") or "").strip()
+
+    if full_text:
+        if finish_reason.upper() in ("MAX_TOKENS", "LENGTH"):
+            full_text += "\n\n> [Warning: Gemini output was truncated because maxOutputTokens was reached.]"
+        return True, full_text, ""
+
+    if block_reason:
+        return False, "", f"Gemini blocked the prompt (blockReason={block_reason})"
+    if finish_reason:
+        if finish_reason.upper() in ("MAX_TOKENS", "LENGTH"):
+            return (
+                False,
+                "",
+                "Gemini exhausted maxOutputTokens during internal thinking before producing visible output",
+            )
+        return False, "", f"Gemini returned no text output (finishReason={finish_reason})"
+    return False, "", "Gemini returned an empty response with no text parts"
+
+
 def invoke_provider(
     handle: ProviderHandle,
     system_prompt: str,
@@ -334,12 +553,18 @@ def invoke_provider(
             cmd.append("-")
             stdin_bytes = combined.encode("utf-8")
         else:
-            cmd = [handle.executable, "--output-format", "text", "--disable-slash-commands"]
+            cmd = [handle.executable, "--output-format", "stream-json", "--disable-slash-commands"]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])
             for d in valid_dirs:
                 cmd.extend(["--add-dir", d])
-            cmd.extend(["-p", combined])
+            if len(combined) > MAX_SAFE_AGY_CLI_ARG_CHARS:
+                cmd.extend(["--input-format", "stream-json"])
+                stdin_bytes = (
+                    json.dumps({"event": "user", "message": {"content": combined}}) + "\n"
+                ).encode("utf-8")
+            else:
+                cmd.extend(["-p", combined])
 
         eff_timeout = max(360, timeout_s) if valid_dirs else max(15, timeout_s)
         try:
@@ -356,10 +581,21 @@ def invoke_provider(
         except OSError as exc:
             return False, "", f"Failed to execute CLI '{handle.executable}': {exc}"
 
-        out = strip_ansi(proc.stdout.decode("utf-8", errors="replace")).strip()
+        raw_out = strip_ansi(proc.stdout.decode("utf-8", errors="replace")).strip()
         err = strip_ansi(proc.stderr.decode("utf-8", errors="replace")).strip()
-        if proc.returncode != 0:
-            return False, "", f"CLI exited with code {proc.returncode}: {(err or out)[:400]}"
+        if handle.provider == "gemini":
+            parsed_out, agy_err = parse_agy_output(raw_out)
+            if proc.returncode != 0:
+                detail = agy_err or err or parsed_out or raw_out
+                return False, "", f"CLI exited with code {proc.returncode}: {detail[:400]}"
+            if not parsed_out and agy_err:
+                return False, "", f"CLI failed: {agy_err[:400]}"
+            out = parsed_out
+        else:
+            out = raw_out
+            if proc.returncode != 0:
+                return False, "", f"CLI exited with code {proc.returncode}: {(err or out)[:400]}"
+
         if not out:
             return False, "", f"CLI produced empty output. {err[:300]}"
         return True, out, ""
@@ -383,7 +619,7 @@ def invoke_provider(
                 timeout_s,
             )
             if status >= 400:
-                return False, "", f"Anthropic HTTP {status}: {raw[:400]}"
+                return False, "", f"Anthropic HTTP {status}: {extract_http_error_detail(raw)}"
             obj = json.loads(raw)
             texts = [b.get("text", "") for b in obj.get("content", []) if b.get("type") == "text"]
             return True, "\n".join(t for t in texts if t).strip(), ""
@@ -401,7 +637,7 @@ def invoke_provider(
                 timeout_s,
             )
             if status >= 400:
-                return False, "", f"OpenAI HTTP {status}: {raw[:400]}"
+                return False, "", f"OpenAI HTTP {status}: {extract_http_error_detail(raw)}"
             obj = json.loads(raw)
             texts: List[str] = []
             for item in obj.get("output", []):
@@ -414,26 +650,24 @@ def invoke_provider(
             return True, "\n".join(t for t in texts if t).strip(), ""
 
         # Google Gemini generateContent endpoint
-        model_id = handle.model.removeprefix("models/")
+        model_id = handle.model.strip().removeprefix("models/")
+        eff_max_tokens = resolve_gemini_max_tokens(model_id, max_tokens)
+        payload: Dict[str, object] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        }
+        if eff_max_tokens > 0:
+            payload["generationConfig"] = {"maxOutputTokens": eff_max_tokens}
         status, raw = post_https_json(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
             {"x-goog-api-key": api_key},
-            {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"maxOutputTokens": max_tokens},
-            },
+            payload,
             timeout_s,
         )
         if status >= 400:
-            return False, "", f"Gemini HTTP {status}: {raw[:400]}"
+            return False, "", f"Gemini HTTP {status}: {extract_http_error_detail(raw)}"
         obj = json.loads(raw)
-        texts = []
-        for cand in obj.get("candidates", []):
-            for part in cand.get("content", {}).get("parts", []):
-                if "text" in part:
-                    texts.append(part["text"])
-        return True, "\n".join(t for t in texts if t).strip(), ""
+        return parse_gemini_generate_content(obj)
     except Exception as exc:  # noqa: BLE001
         return False, "", f"API request failed ({handle.provider}): {exc}"
 

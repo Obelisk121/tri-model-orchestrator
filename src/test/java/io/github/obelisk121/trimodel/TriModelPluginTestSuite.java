@@ -2,6 +2,13 @@ package io.github.obelisk121.trimodel;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.github.obelisk121.trimodel.app.SshMountService;
+import io.github.obelisk121.trimodel.app.StudioConfigStore;
+import io.github.obelisk121.trimodel.app.StudioWorkspaceService;
+import io.github.obelisk121.trimodel.app.TriModelStudioServer;
+import io.github.obelisk121.trimodel.app.desktop.DesktopMarkdownRenderer;
+import io.github.obelisk121.trimodel.app.desktop.DesktopTheme;
+import io.github.obelisk121.trimodel.app.desktop.TriModelDesktopFrame;
 import io.github.obelisk121.trimodel.auth.OAuthPkceService;
 import io.github.obelisk121.trimodel.auth.OAuthSessionStore;
 import io.github.obelisk121.trimodel.auth.OAuthToken;
@@ -82,6 +89,10 @@ public final class TriModelPluginTestSuite {
         runTest("CLI workspace working directory & authorized path flags (claude, codex, agy)", TriModelPluginTestSuite::testCliWorkspaceDirectoryAndAuthorizedPathFlags);
         runTest("WorkspacePathService (prompt path detection, secret/system guards, repo root & snapshots)", TriModelPluginTestSuite::testWorkspacePathDetectionSafetyAndSnapshots);
         runTest("OrchestrationEngine workspace path propagation across Audit & Bug-Fix modes", TriModelPluginTestSuite::testOrchestrationEngineWorkspacePropagation);
+        runTest("Gemini Interactions/generateContent & Antigravity (agy) response edge cases", TriModelPluginTestSuite::testGeminiAndAgyResponseEdgeCases);
+        runTest("Standalone Tri-Model AI Studio (HTTP, CSRF guard, SSE orchestration, workspace diff/apply/undo)", TriModelPluginTestSuite::testStandaloneStudioServerAndWorkspaceDiffApplyUndo);
+        runTest("Native Desktop GUI Frame, Icon Renderer, Theme Switch & Live Swing Orchestration", TriModelPluginTestSuite::testNativeDesktopGuiFrameAndMarkdownRenderer);
+        runTest("SSH Remote Directory Mount (tar guards, saved profiles, live sshd browse/mount/apply/undo/sync)", TriModelPluginTestSuite::testSshRemoteMountBrowseSyncWriteThroughApplyAndUndo);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -890,11 +901,13 @@ public final class TriModelPluginTestSuite {
     }
 
     private static void testCliAuthNormalizationAndSignOut() {
-        // 1. agy must NEVER receive -o or empty -p ""; must receive --output-format text --model <m> -p {prompt}
+        // 1. agy must NEVER receive -o or empty -p ""; must receive --output-format stream-json --model <m> -p {prompt}
         List<String> agyNormalized = CliModelClient.normalizeArgsForExecution(
                 ModelProviderType.GEMINI, "agy", List.of("-p", "", "-o", "text"), "gemini-4-neon-high");
         assertTrue(!agyNormalized.contains("-o"), "agy args never contain -o");
-        assertTrue(agyNormalized.contains("--output-format") && agyNormalized.contains("text"), "agy uses --output-format text");
+        assertTrue(agyNormalized.contains("--output-format") && agyNormalized.contains("stream-json"),
+                "agy defaults to --output-format stream-json for live heartbeats and token accounting");
+        assertTrue(agyNormalized.contains("--disable-slash-commands"), "agy includes --disable-slash-commands");
         assertTrue(agyNormalized.contains("--model") && agyNormalized.contains("gemini-4-neon-high"), "agy passes selected --model");
         assertTrue(agyNormalized.contains("{prompt}"), "agy injects prompt via -p {prompt}");
 
@@ -1460,6 +1473,844 @@ public final class TriModelPluginTestSuite {
                 .execute("Audit /opt/repo/waypost", auditOpts, OrchestrationListener.NO_OP, () -> false);
         assertEquals(3, failedAudit.stages().size(),
                 "DEEP_ANALYSIS must NOT launch Stage 4 Synthesizer when all 3 Round-1 audit lenses fail");
+    }
+
+    private static void testGeminiAndAgyResponseEdgeCases() {
+        // 1. Effective max_output_tokens floor & caps for Gemini reasoning and Nano Banana models
+        assertEquals(32_768, GeminiClient.resolveEffectiveMaxOutputTokens("gemini-4-neon", 64),
+                "Gemini 4 Neon raises 64-token limit to 32768 floor so thoughts never starve output");
+        assertEquals(32_768, GeminiClient.resolveEffectiveMaxOutputTokens("models/gemini-helium", 4096),
+                "Gemini Helium raises 4096-token limit to 32768 floor");
+        assertEquals(32_768, GeminiClient.resolveEffectiveMaxOutputTokens("gemini-4-carbon", 65_536),
+                "Gemini 4 Carbon caps synchronous max_output_tokens at 32768");
+        assertEquals(0, GeminiClient.resolveEffectiveMaxOutputTokens("gemini-nano-banana-3", 8192),
+                "Nano Banana omits max_output_tokens");
+
+        // 2. Google JSON-array HTTP error unwrapping
+        String googleArrayErr = "[{\"error\":{\"code\":400,\"message\":\"Invalid value at 'input'\",\"status\":\"INVALID_ARGUMENT\"}}]";
+        String unwrappedErr = HttpTransport.extractErrorDetail(400, googleArrayErr);
+        assertTrue(unwrappedErr.contains("INVALID_ARGUMENT") && unwrappedErr.contains("Invalid value at 'input'"),
+                "HttpTransport unwraps Google JSON-array error payloads: " + unwrappedErr);
+
+        // 3. Interactions API: Api-Revision header, modern Step[] multi-turn input, contiguous text, total_thought_tokens
+        AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
+        AtomicReference<JsonObject> capturedBody = new AtomicReference<>();
+        AtomicReference<String> mockInteractionsResp = new AtomicReference<>("""
+                {
+                  "id": "int_step_test",
+                  "model": "gemini-helium",
+                  "status": "completed",
+                  "steps": [
+                    {"type": "thought", "content": [{"type": "text", "text": "Checking types. "}, {"type": "text", "text": "All safe."}]},
+                    {"type": "model_output", "content": [{"type": "text", "text": "public int add("}, {"type": "text", "text": "int a, int b) { return a + b; }"}]}
+                  ],
+                  "usage": {"total_input_tokens": 210, "total_output_tokens": 40, "total_thought_tokens": 125}
+                }
+                """);
+
+        GeminiClient heliumInteractions = new GeminiClient(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gem-key",
+                "models/gemini-helium",
+                GeminiApiStyle.INTERACTIONS,
+                (url, headers, body, timeout, cancel) -> {
+                    capturedHeaders.set(headers);
+                    capturedBody.set(JsonParser.parseString(body).getAsJsonObject());
+                    return new HttpTransport.HttpResult(200, mockInteractionsResp.get(), 20, false, null);
+                }
+        );
+        assertEquals("gemini-helium", heliumInteractions.getModelId(), "Leading models/ prefix normalized on GeminiClient");
+
+        ModelRequest multiTurnReq = new ModelRequest(
+                "Sys",
+                "Implement add",
+                List.of(ChatMessage.user("Need Java helper"), ChatMessage.assistant("Sure, share signature")),
+                4096,
+                30
+        );
+        ModelResponse intRes = heliumInteractions.generate(multiTurnReq, () -> false);
+        assertTrue(intRes.success(), "Interactions multi-turn succeeded: " + intRes.errorMessage());
+        assertEquals(GeminiClient.INTERACTIONS_API_REVISION, capturedHeaders.get().get("Api-Revision"),
+                "Interactions sends Api-Revision: 2026-05-20 header");
+        assertEquals(32_768,
+                capturedBody.get().getAsJsonObject("generation_config").get("max_output_tokens").getAsInt(),
+                "Interactions payload applies 32768 reasoning token floor");
+        var inputSteps = capturedBody.get().getAsJsonArray("input");
+        assertEquals(3, inputSteps.size(), "Multi-turn input has 3 Step[] entries");
+        assertEquals("user_input", inputSteps.get(0).getAsJsonObject().get("type").getAsString(),
+                "Turn 1 uses modern Step type=user_input (not legacy role)");
+        assertEquals("model_output", inputSteps.get(1).getAsJsonObject().get("type").getAsString(),
+                "Turn 2 uses modern Step type=model_output");
+        assertTrue(!inputSteps.get(0).getAsJsonObject().has("role"), "Legacy role field omitted from Interactions input");
+        assertEquals("public int add(int a, int b) { return a + b; }", intRes.content(),
+                "Contiguous text blocks in model_output step concatenated without injecting mid-line newline");
+        assertEquals("Checking types. All safe.", intRes.thinking(), "Thought content[] extracted cleanly");
+        assertEquals(165L, intRes.outputTokens(), "outputTokens includes total_output_tokens + total_thought_tokens (40 + 125)");
+
+        // Interactions incomplete without text -> error; incomplete with partial text -> truncation warning; failed with errors[] -> error
+        mockInteractionsResp.set("""
+                {
+                  "id": "int_inc_empty",
+                  "status": "incomplete",
+                  "steps": [{"type": "thought", "summary": "Long chain of thought..."}],
+                  "usage": {"total_input_tokens": 100, "total_thought_tokens": 4096}
+                }
+                """);
+        ModelResponse incEmpty = heliumInteractions.generate(ModelRequest.simple("", "Hi"), () -> false);
+        assertTrue(!incEmpty.success() && incEmpty.errorMessage().contains("incomplete"),
+                "Empty incomplete Interaction reports actionable error: " + incEmpty.errorMessage());
+
+        mockInteractionsResp.set("""
+                {
+                  "id": "int_inc_partial",
+                  "status": "incomplete",
+                  "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Partial answer"}]}]
+                }
+                """);
+        ModelResponse incPartial = heliumInteractions.generate(ModelRequest.simple("", "Hi"), () -> false);
+        assertTrue(incPartial.success() && incPartial.content().contains("Partial answer")
+                        && incPartial.content().contains("max_output_tokens")
+                        && incPartial.content().contains("truncated"),
+                "Partial incomplete Interaction preserves text and appends truncation warning: " + incPartial.content());
+
+        mockInteractionsResp.set("""
+                {
+                  "id": "int_failed",
+                  "status": "failed",
+                  "errors": [{"code": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for gemini-helium"}]
+                }
+                """);
+        ModelResponse failedInt = heliumInteractions.generate(ModelRequest.simple("", "Hi"), () -> false);
+        assertTrue(!failedInt.success() && failedInt.errorMessage().contains("Quota exceeded"),
+                "Failed Interaction surfaces errors[] message: " + failedInt.errorMessage());
+
+        // 4. generateContent API: models/ URL safety, consecutive role merging, thought part separation, blockReason & finishReason
+        AtomicReference<String> capturedGenUrl = new AtomicReference<>();
+        AtomicReference<JsonObject> capturedGenBody = new AtomicReference<>();
+        AtomicReference<String> mockGenResp = new AtomicReference<>("""
+                {
+                  "modelVersion": "gemini-4-neon-001",
+                  "candidates": [
+                    {
+                      "finishReason": "STOP",
+                      "content": {
+                        "role": "model",
+                        "parts": [
+                          {"thought": true, "text": "Verify null safety before returning."},
+                          {"text": "return value != null "},
+                          {"text": "? value.trim() : \\"\\";"}
+                        ]
+                      }
+                    }
+                  ],
+                  "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 18, "thoughtsTokenCount": 82}
+                }
+                """);
+
+        GeminiClient genClient = new GeminiClient(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gem-key",
+                "models/gemini-4-neon",
+                GeminiApiStyle.GENERATE_CONTENT,
+                (url, headers, body, timeout, cancel) -> {
+                    capturedGenUrl.set(url);
+                    capturedGenBody.set(JsonParser.parseString(body).getAsJsonObject());
+                    return new HttpTransport.HttpResult(200, mockGenResp.get(), 18, false, null);
+                }
+        );
+        ModelRequest trickyHistoryReq = new ModelRequest(
+                "Sys",
+                "Finish snippet",
+                List.of(
+                        ChatMessage.assistant("Leading assistant turn to drop"),
+                        ChatMessage.user("First user note"),
+                        ChatMessage.user("Second consecutive user note")
+                ),
+                2048,
+                30
+        );
+        ModelResponse genRes = genClient.generate(trickyHistoryReq, () -> false);
+        assertTrue(genRes.success(), "generateContent succeeded: " + genRes.errorMessage());
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent",
+                capturedGenUrl.get(), "models/ prefix stripped so URL never double-prefixes models/models%2F");
+        assertEquals(1, capturedGenBody.get().getAsJsonArray("contents").size(),
+                "Leading model turn skipped and consecutive user turns merged into 1 user content entry");
+        assertEquals("return value != null ? value.trim() : \"\";", genRes.content(),
+                "generateContent parts joined without artificial newline and thought:true excluded from content");
+        assertEquals("Verify null safety before returning.", genRes.thinking(),
+                "generateContent thought:true part routed to thinking()");
+        assertEquals("gemini-4-neon-001", genRes.modelId(), "generateContent records concrete modelVersion");
+        assertEquals(100L, genRes.outputTokens(), "generateContent sums candidatesTokenCount + thoughtsTokenCount (18 + 82)");
+
+        mockGenResp.set("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}");
+        ModelResponse blockedRes = genClient.generate(ModelRequest.simple("", "Hi"), () -> false);
+        assertTrue(!blockedRes.success() && blockedRes.errorMessage().contains("SAFETY"),
+                "promptFeedback.blockReason surfaces clear error: " + blockedRes.errorMessage());
+
+        mockGenResp.set("{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Only thought\"}]}}]}");
+        ModelResponse starvedRes = genClient.generate(ModelRequest.simple("", "Hi"), () -> false);
+        assertTrue(!starvedRes.success() && starvedRes.errorMessage().contains("MAX_TOKENS"),
+                "Empty MAX_TOKENS candidate reports thinking exhaustion error instead of blank output");
+
+        // 5. Antigravity (agy) CLI parser: ACTIVE+DONE dedup, thought separation, usage dedup, standalone JSON, and >24KB stdin plan
+        String agyActiveDoneAndThought = "\u001B]0;Antigravity Title\u001B\\"
+                + "⠋ Thinking...\r{\"session_id\":\"s9\",\"event\":\"step_update\",\"step_update\":{\"step_index\":0,\"state\":\"ACTIVE\",\"step_type\":\"thought\",\"text_delta\":\"Inspecting lock order.\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":25}}}\n"
+                + "{\"session_id\":\"s9\",\"event\":\"step_update\",\"step_update\":{\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"thought\",\"text_delta\":\"Inspecting lock order.\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":25}}}\n"
+                + "{\"session_id\":\"s9\",\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"def safe_run():\\n\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":45}}}\n"
+                + "{\"session_id\":\"s9\",\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"    return True\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":60}}}\n"
+                + "{\"session_id\":\"s9\",\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"def safe_run():\\n    return True\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":60}}}\n";
+        CliModelClient.ParsedCliOutput parsedStream = CliModelClient.parseAgyStreamOrTextOutput(agyActiveDoneAndThought);
+        assertEquals("def safe_run():\n    return True", parsedStream.content(),
+                "ACTIVE + cumulative DONE deduplicated and thought step excluded from response content");
+        assertEquals("Inspecting lock order.", parsedStream.thinking(),
+                "Thought step routed to ParsedCliOutput.thinking() without ACTIVE+DONE duplication");
+        assertEquals(5000L, parsedStream.inputTokens(), "Stream input_tokens captured");
+        assertEquals(60L, parsedStream.outputTokens(),
+                "Repeated step_update.usage snapshots deduplicated (60 instead of 25+25+45+60+60=215)");
+
+        String standalonePrettyJson = """
+                {
+                  "status": "SUCCESS",
+                  "conversation_id": "conv_42",
+                  "response": "VERDICT: APPROVE\\nAll invariants hold.",
+                  "usage": {
+                    "input_tokens": 3100,
+                    "output_tokens": 95
+                  }
+                }
+                """;
+        CliModelClient.ParsedCliOutput parsedJsonMode = CliModelClient.parseAgyStreamOrTextOutput(standalonePrettyJson);
+        assertEquals("VERDICT: APPROVE\nAll invariants hold.", parsedJsonMode.content(),
+                "Standalone --output-format json envelope parsed instead of leaking raw JSON");
+        assertEquals(3100L, parsedJsonMode.inputTokens(), "Standalone JSON input_tokens parsed");
+        assertEquals(95L, parsedJsonMode.outputTokens(), "Standalone JSON output_tokens parsed");
+
+        String standaloneErrorJson = "{\"status\":\"ERROR\",\"error\":{\"message\":\"Authentication expired. Run agy login.\"}}";
+        CliModelClient.ParsedCliOutput parsedErrJson = CliModelClient.parseAgyStreamOrTextOutput(standaloneErrorJson);
+        assertEquals("", parsedErrJson.content(), "Error JSON produces empty content");
+        assertTrue(parsedErrJson.errorMessage() != null && parsedErrJson.errorMessage().contains("Authentication expired"),
+                "Error JSON extracts nested error.message: " + parsedErrJson.errorMessage());
+
+        String largePrompt = "X".repeat(CliModelClient.MAX_SAFE_AGY_CLI_ARG_CHARS + 500);
+        List<String> normAgy = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.GEMINI, "agy", List.of(), "gemini-4-neon-high");
+        CliModelClient.CliExecutionPlan largePlan = CliModelClient.prepareProcessArgsAndStdin("agy", normAgy, largePrompt);
+        assertTrue(!largePlan.args().contains("-p"), "Large >24KB agy prompt removes -p arg to avoid OS argv limit");
+        assertTrue(largePlan.args().contains("--input-format") && largePlan.args().contains("stream-json"),
+                "Large >24KB agy prompt switches to --input-format stream-json");
+        assertTrue(largePlan.stdinPayload() != null && largePlan.stdinPayload().endsWith("\n"),
+                "Large >24KB agy prompt streams NDJSON user event over stdin");
+        JsonObject stdinEvent = JsonParser.parseString(largePlan.stdinPayload().trim()).getAsJsonObject();
+        assertEquals("user", stdinEvent.get("event").getAsString(), "agy stdin NDJSON event=user");
+        assertEquals(largePrompt, stdinEvent.getAsJsonObject("message").get("content").getAsString(),
+                "agy stdin NDJSON preserves full prompt payload");
+
+        // 6. ModelDiscoveryService: gemini-helium generation-4 ranking & non-chat Gemini model exclusion
+        ModelDiscoveryService.clearCache();
+        ModelDiscoveryService heliumDiscovery = new ModelDiscoveryService((url, headers, timeout, cancel) -> {
+            String body = """
+                    {
+                      "models": [
+                        {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-helium", "displayName": "Gemini Helium", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-nano-banana-3", "displayName": "Nano Banana 3", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-omni-1.2-flash", "displayName": "Gemini Omni 1.2", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-decision-2", "displayName": "Gemini Decision 2", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-live-1", "displayName": "Gemini Live 1", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/genie-4", "displayName": "Genie 4", "supportedGenerationMethods": ["generateContent"]}
+                      ]
+                    }
+                    """;
+            return new HttpTransport.HttpResult(200, body, 10, false, null);
+        }, null);
+        ProviderConfig gemApiCfg = ProviderConfig.defaultsFor(ModelProviderType.GEMINI);
+        gemApiCfg.connectionMode = ConnectionMode.REST_API;
+        ModelDiscoveryService.DiscoveryResult heliumRes = heliumDiscovery.fetchAvailableModels(
+                ModelProviderType.GEMINI, gemApiCfg, "gem-key", true, () -> false);
+        assertTrue(heliumRes.success(), "Gemini discovery with Helium succeeded");
+        assertEquals(List.of("gemini-helium", "gemini-3.8-flash", "gemini-2.5-pro"), heliumRes.modelIds(),
+                "gemini-helium sorts as Gen-4 ahead of 3.8/2.5 while Nano Banana, Omni, Decision, Live, and Genie are excluded");
+    }
+
+    private static void testStandaloneStudioServerAndWorkspaceDiffApplyUndo() throws Exception {
+        Path tempRoot = Files.createTempDirectory("trimodel-studio-test-");
+        Path workspaceDir = Files.createDirectories(tempRoot.resolve("demo-repo"));
+        Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+        Path calcPy = Files.writeString(
+                workspaceDir.resolve("calc.py"),
+                "def add(a, b):\n    return a - b\n",
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(workspaceDir.resolve(".env"), "API_SECRET=never_expose\n", StandardCharsets.UTF_8);
+
+        try {
+            StudioWorkspaceService wsService = new StudioWorkspaceService();
+            StudioConfigStore cfgStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), workspaceDir.toString());
+            cfgStore.saveToDisk();
+            assertTrue(Files.isRegularFile(cfgDir.resolve("studio-config.json")), "StudioConfigStore persisted JSON");
+
+            // 1. Secret-safe file listing & path-traversal rejection
+            var listedFiles = wsService.listWorkspaceFiles(workspaceDir.toString(), 50);
+            assertEquals(1, listedFiles.size(), "Workspace listing includes calc.py and excludes .env");
+            assertEquals("calc.py", listedFiles.get(0).relativePath(), "Listed relative path is calc.py");
+
+            var blockedTraversal = wsService.applyChanges(workspaceDir.toString(), List.of(
+                    new StudioWorkspaceService.FileWriteRequest("../escape.py", "bad")
+            ));
+            assertTrue(!blockedTraversal.success(), "Path traversal ../escape.py rejected");
+
+            var blockedEnv = wsService.applyChanges(workspaceDir.toString(), List.of(
+                    new StudioWorkspaceService.FileWriteRequest(".env", "OVERWRITE=1")
+            ));
+            assertTrue(!blockedEnv.success(), "Sensitive .env overwrite rejected");
+
+            // 2. Unified diff computation
+            String fixedCalc = "def add(a: int, b: int) -> int:\n    return a + b\n";
+            var diff = wsService.computeDiff(workspaceDir.toString(), "calc.py", fixedCalc);
+            assertTrue(diff.existsOnDisk() && !diff.identical(), "calc.py recognized as modified");
+            assertEquals(2, diff.addedLines(), "Diff counts 2 added lines");
+            assertEquals(2, diff.removedLines(), "Diff counts 2 removed lines");
+
+            // 3. Embedded HTTP + CSRF + SSE orchestration server end-to-end
+            Map<ModelProviderType, ModelClient> mockClients = new EnumMap<>(ModelProviderType.class);
+            mockClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req -> "Blueprint: fix subtraction typo in calc.py"));
+            mockClients.put(ModelProviderType.CLAUDE, stub(ModelProviderType.CLAUDE, req ->
+                    "Implemented fix:\n### FILE: calc.py\n```python\n" + fixedCalc + "```\n### FILE: test_calc.py\n```python\nfrom calc import add\nassert add(2, 3) == 5\n```"));
+            mockClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req -> "Verified types and addition.\nVERDICT: APPROVE"));
+
+            java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+            try (TriModelStudioServer server = new TriModelStudioServer(
+                    "127.0.0.1", 0, cfgStore, wsService, () -> mockClients, null)) {
+                server.start();
+                String base = "http://127.0.0.1:" + server.getBoundPort();
+                String token = server.getCsrfToken();
+
+                // Static index.html serves injected CSRF token
+                var indexResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/")).GET().build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, indexResp.statusCode(), "GET / returns 200");
+                assertTrue(indexResp.body().contains(token), "index.html embeds per-session CSRF token");
+
+                // Unauthenticated /api/bootstrap without X-TriModel-Token must return 403
+                var unauthResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/bootstrap")).GET().build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(403, unauthResp.statusCode(), "Missing CSRF token rejected with HTTP 403");
+
+                // Cross-origin request from untrusted site rejected even with token
+                var badOriginResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/bootstrap"))
+                                .header("X-TriModel-Token", token)
+                                .header("Origin", "https://evil.example.com")
+                                .GET().build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(403, badOriginResp.statusCode(), "Non-localhost Origin header rejected with HTTP 403");
+
+                // Authenticated bootstrap succeeds
+                var bootResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/bootstrap"))
+                                .header("X-TriModel-Token", token)
+                                .GET().build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, bootResp.statusCode(), "Authenticated /api/bootstrap returns 200");
+                JsonObject bootJson = JsonParser.parseString(bootResp.body()).getAsJsonObject();
+                assertEquals("demo-repo", bootJson.get("workspaceName").getAsString(), "Bootstrap reports workspaceName");
+
+                // Start PIPELINE orchestration and consume full SSE stream until run_completed
+                String startPayload = "{\"prompt\":\"Fix bug in calc.py\",\"mode\":\"PIPELINE\",\"attachedFiles\":[\"calc.py\"]}";
+                var startResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/orchestrate/start"))
+                                .header("X-TriModel-Token", token)
+                                .header("Content-Type", "application/json")
+                                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(startPayload))
+                                .build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, startResp.statusCode(), "POST /api/orchestrate/start returns 200: " + startResp.body());
+                String runId = JsonParser.parseString(startResp.body()).getAsJsonObject().get("runId").getAsString();
+
+                var sseResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(
+                                        base + "/api/orchestrate/events?runId=" + runId + "&token=" + token))
+                                .GET().build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, sseResp.statusCode(), "SSE stream completed cleanly with HTTP 200");
+                assertTrue(sseResp.body().contains("event: stage_completed"), "SSE stream emitted stage_completed events");
+                assertTrue(sseResp.body().contains("event: run_completed"), "SSE stream emitted final run_completed event");
+                assertTrue(sseResp.body().contains("test_calc.py"), "SSE run_completed includes extracted ProposedFileChange");
+
+                // Apply both calc.py (modified) and test_calc.py (new file) via REST API, then Undo
+                JsonObject applyReq = new JsonObject();
+                com.google.gson.JsonArray filesArr = new com.google.gson.JsonArray();
+                JsonObject f1 = new JsonObject();
+                f1.addProperty("filePath", "calc.py");
+                f1.addProperty("code", fixedCalc);
+                filesArr.add(f1);
+                JsonObject f2 = new JsonObject();
+                f2.addProperty("filePath", "test_calc.py");
+                f2.addProperty("code", "assert True\n");
+                filesArr.add(f2);
+                applyReq.add("files", filesArr);
+
+                var applyResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/changes/apply"))
+                                .header("X-TriModel-Token", token)
+                                .header("Content-Type", "application/json")
+                                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(applyReq.toString()))
+                                .build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, applyResp.statusCode(), "POST /api/changes/apply returns 200: " + applyResp.body());
+                assertEquals(fixedCalc, Files.readString(calcPy, StandardCharsets.UTF_8), "calc.py updated on disk");
+                assertTrue(Files.isRegularFile(workspaceDir.resolve("test_calc.py")), "test_calc.py created on disk");
+
+                var undoResp = http.send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/changes/undo"))
+                                .header("X-TriModel-Token", token)
+                                .header("Content-Type", "application/json")
+                                .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}"))
+                                .build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(200, undoResp.statusCode(), "POST /api/changes/undo returns 200: " + undoResp.body());
+                assertEquals("def add(a, b):\n    return a - b\n", Files.readString(calcPy, StandardCharsets.UTF_8),
+                        "Undo restored original calc.py byte-for-byte");
+                assertTrue(!Files.exists(workspaceDir.resolve("test_calc.py")),
+                        "Undo deleted newly created test_calc.py");
+            }
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testNativeDesktopGuiFrameAndMarkdownRenderer() throws Exception {
+        // 1. Vector multi-resolution icon rendering (works even in headless environments)
+        var icon256 = DesktopTheme.renderTriModelIcon(256);
+        assertEquals(256, icon256.getWidth(), "Rendered 256px desktop icon width");
+        assertEquals(256, icon256.getHeight(), "Rendered 256px desktop icon height");
+
+        // 2. Pure-Java DesktopMarkdownRenderer in both Dark and Light themes
+        String sampleMd = "## Audit Matrix\n\n| Check | Status |\n|---|---|\n| Auth | [VERIFIED] |\n\n```python\ndef ok(): return True\n```\nVERDICT: APPROVE";
+        String darkHtml = DesktopMarkdownRenderer.toHtmlDocument(sampleMd, DesktopTheme.DARK);
+        String lightHtml = DesktopMarkdownRenderer.toHtmlDocument(sampleMd, DesktopTheme.LIGHT);
+        assertTrue(darkHtml.contains("<table>") && darkHtml.contains("badge-ok") && darkHtml.contains("VERDICT: APPROVE"),
+                "Dark desktop Markdown renders tables and verification badges");
+        assertTrue(lightHtml.contains("#FFFFFF") && lightHtml.contains("def ok(): return True"),
+                "Light desktop Markdown renders light surface and code block");
+
+        // 3. Full Swing JFrame integration test when graphical display (or Xvfb) is available
+        if (java.awt.GraphicsEnvironment.isHeadless()) {
+            return;
+        }
+
+        Path tempRoot = Files.createTempDirectory("trimodel-desktop-gui-");
+        Path wsDir = Files.createDirectories(tempRoot.resolve("my-service"));
+        Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+        Files.writeString(wsDir.resolve("handler.py"),
+                "def process_order(amount):\n    return amount * 0.9\n",
+                StandardCharsets.UTF_8);
+
+        try {
+            StudioWorkspaceService wsService = new StudioWorkspaceService();
+            StudioConfigStore cfgStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), wsDir.toString());
+
+            Map<ModelProviderType, ModelClient> mockClients = new EnumMap<>(ModelProviderType.class);
+            mockClients.put(ModelProviderType.GEMINI, stub(ModelProviderType.GEMINI, req ->
+                    "### Engineering Blueprint\n1. Validate non-negative `amount` and apply precision rounding.\n2. Add regression tests in `test_handler.py`."));
+            mockClients.put(ModelProviderType.CLAUDE, stub(ModelProviderType.CLAUDE, req ->
+                    "### Implementation\n### FILE: handler.py\n```python\ndef process_order(amount: float) -> float:\n    if amount < 0:\n        raise ValueError('amount must be non-negative')\n    return round(amount * 0.9, 2)\n```\n### FILE: test_handler.py\n```python\nfrom handler import process_order\n\ndef test_process_order():\n    assert process_order(100.0) == 90.0\n```"));
+            mockClients.put(ModelProviderType.CHATGPT, stub(ModelProviderType.CHATGPT, req ->
+                    "| Topic | Status | Evidence |\n|---|---|---|\n| Negative amount guard | [VERIFIED] | Raises `ValueError` |\n\nVERDICT: APPROVE"));
+
+            final TriModelDesktopFrame[] frameHolder = new TriModelDesktopFrame[1];
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                TriModelDesktopFrame frame = new TriModelDesktopFrame(cfgStore, wsService, () -> mockClients);
+                frame.setSize(1340, 820);
+                frame.setVisible(true);
+                frame.getPromptAreaForTest().setText("Harden process_order in handler.py with input validation and unit tests.");
+                frame.startOrchestrationRun();
+                frameHolder[0] = frame;
+            });
+
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (System.currentTimeMillis() < deadline) {
+                final boolean[] done = {false};
+                javax.swing.SwingUtilities.invokeAndWait(() -> done[0] = !frameHolder[0].isRunningForTest());
+                if (done[0]) break;
+                Thread.sleep(60);
+            }
+
+            final int[] extractedCount = {0};
+            javax.swing.SwingUtilities.invokeAndWait(() -> extractedCount[0] = frameHolder[0].getExtractedChangeCountForTest());
+            assertEquals(2, extractedCount[0], "Native desktop frame extracted 2 proposed file changes with live diffs");
+
+            String shotDirProp = System.getProperty("trimodel.screenshot.dir", "").trim();
+            if (!shotDirProp.isEmpty()) {
+                Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                Thread.sleep(150);
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    TriModelDesktopFrame f = frameHolder[0];
+                    saveComponentSnapshot(f.getRootPane(), shotDir.resolve("desktop_synthesis_dark.png"));
+                    f.getOutputTabsForTest().setSelectedIndex(5); // Code Changes & Diff tab
+                });
+                Thread.sleep(150);
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    TriModelDesktopFrame f = frameHolder[0];
+                    saveComponentSnapshot(f.getRootPane(), shotDir.resolve("desktop_diff_dark.png"));
+                    f.toggleTheme(); // Verify light mode rendering
+                });
+                Thread.sleep(150);
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    TriModelDesktopFrame f = frameHolder[0];
+                    saveComponentSnapshot(f.getRootPane(), shotDir.resolve("desktop_diff_light.png"));
+                    f.toggleTheme(); // Toggle back to dark cleanly
+                });
+            } else {
+                javax.swing.SwingUtilities.invokeAndWait(() -> {
+                    frameHolder[0].toggleTheme();
+                    frameHolder[0].toggleTheme();
+                });
+            }
+
+            javax.swing.SwingUtilities.invokeAndWait(() -> frameHolder[0].dispose());
+        } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testSshRemoteMountBrowseSyncWriteThroughApplyAndUndo() throws Exception {
+        Path tempRoot = Files.createTempDirectory("trimodel-ssh-test-");
+        Process sshdProc = null;
+        try {
+            // 1. Profile validation & POSIX remote shell quoting
+            SshMountService.SshMountProfile badHost = new SshMountService.SshMountProfile();
+            badHost.host = "-oProxyCommand=evil";
+            badHost.remotePath = "/srv/app";
+            assertTrue(SshMountService.validateProfile(badHost) != null, "Flag-injection host '-o...' rejected");
+            assertEquals("cd \"$HOME\"/'my dir'\\''s/repo'",
+                    SshMountService.remoteCdExpression("~/my dir's/repo"),
+                    "remoteCdExpression expands ~/ while single-quoting single quotes safely");
+
+            // 2. Saved SSH connection bookmark CRUD & persistence
+            Path cfgDir = Files.createDirectories(tempRoot.resolve("cfg"));
+            Path localFallbackWs = Files.createDirectories(tempRoot.resolve("local-ws"));
+            StudioConfigStore store = new StudioConfigStore(cfgDir.resolve("studio-config.json"), localFallbackWs.toString());
+
+            SshMountService.SshMountProfile p1 = new SshMountService.SshMountProfile();
+            p1.label = "Staging API";
+            p1.host = "staging.example.internal";
+            p1.user = "deploy";
+            p1.port = 2222;
+            p1.remotePath = "/opt/api";
+            SshMountService.SshMountProfile saved = store.upsertSshProfile(p1);
+            assertTrue(!saved.id.isBlank(), "upsertSshProfile assigns UUID");
+
+            SshMountService.SshMountProfile p1Update = saved.copy();
+            p1Update.label = "Staging API v2";
+            store.upsertSshProfile(p1Update);
+            assertEquals(1, store.getSshProfiles().size(), "Upsert deduplicates existing profile");
+            assertEquals("Staging API v2", store.getSshProfiles().get(0).label, "Profile label updated");
+
+            StudioConfigStore reloadedStore = new StudioConfigStore(cfgDir.resolve("studio-config.json"), "");
+            assertEquals(1, reloadedStore.getSshProfiles().size(), "SSH bookmark persisted to studio-config.json");
+            assertTrue(reloadedStore.deleteSshProfile(saved.id), "deleteSshProfile removes saved bookmark");
+            assertEquals(0, reloadedStore.getSshProfiles().size(), "SSH bookmark list empty after delete");
+
+            // 3. Pure-Java tar extractor security guards (Tar-Slip, symlink, .env secret, node_modules)
+            Path tarExtractDir = Files.createDirectories(tempRoot.resolve("tar-out"));
+            java.io.ByteArrayOutputStream tarStream = new java.io.ByteArrayOutputStream();
+            writeTarTestEntry(tarStream, "./src/service.py", (byte) '0', "def ok():\n    return 42\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(tarStream, "./.env.example", (byte) '0', "PORT=8080\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(tarStream, "../../tar_slip_escape.txt", (byte) '0', "escaped".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(tarStream, "./symlink_etc", (byte) '2', new byte[0]);
+            writeTarTestEntry(tarStream, "./.env", (byte) '0', "SECRET=do_not_extract\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(tarStream, "./id_ed25519", (byte) '0', "PRIVATE KEY".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(tarStream, "./node_modules/pkg/index.js", (byte) '0', "module.exports=1".getBytes(StandardCharsets.UTF_8));
+            tarStream.write(new byte[1024]); // 2 EOF zero blocks
+
+            int extracted = SshMountService.extractSafeTarBytes(tarStream.toByteArray(), tarExtractDir);
+            assertEquals(2, extracted, "Only safe source file and .env.example extracted from tar stream");
+            assertTrue(Files.isRegularFile(tarExtractDir.resolve("src/service.py")), "src/service.py extracted");
+            assertTrue(Files.isRegularFile(tarExtractDir.resolve(".env.example")), ".env.example extracted");
+            assertTrue(!Files.exists(tarExtractDir.resolve(".env")), ".env blocked from extraction");
+            assertTrue(!Files.exists(tarExtractDir.resolve("id_ed25519")), "id_ed25519 blocked from extraction");
+            assertTrue(!Files.exists(tarExtractDir.resolve("symlink_etc")), "Symlink tar entry rejected");
+            assertTrue(!Files.exists(tempRoot.resolve("tar_slip_escape.txt")), "Tar-Slip traversal entry rejected");
+
+            // 4. Live local OpenSSH (sshd) end-to-end integration test
+            Path sshdBin = Files.isExecutable(Path.of("/usr/sbin/sshd"))
+                    ? Path.of("/usr/sbin/sshd")
+                    : (CliModelClient.resolveExecutable("sshd") != null ? Path.of(CliModelClient.resolveExecutable("sshd")) : null);
+            String sshKeygenBin = CliModelClient.resolveExecutable("ssh-keygen");
+            if (sshdBin == null || sshKeygenBin == null || !SshMountService.isSshInstalled()) {
+                return;
+            }
+
+            Path sshDir = Files.createDirectories(tempRoot.resolve("sshd-env"));
+            sshDir.toFile().setReadable(false, false);
+            sshDir.toFile().setWritable(false, false);
+            sshDir.toFile().setExecutable(false, false);
+            sshDir.toFile().setReadable(true, true);
+            sshDir.toFile().setWritable(true, true);
+            sshDir.toFile().setExecutable(true, true);
+
+            Path hostKey = sshDir.resolve("ssh_host_ed25519_key");
+            Path clientKey = sshDir.resolve("client_ed25519");
+            runKeygen(sshKeygenBin, hostKey);
+            runKeygen(sshKeygenBin, clientKey);
+
+            Path authKeys = sshDir.resolve("authorized_keys");
+            Files.copy(Path.of(clientKey + ".pub"), authKeys);
+            authKeys.toFile().setReadable(false, false);
+            authKeys.toFile().setWritable(false, false);
+            authKeys.toFile().setReadable(true, true);
+            authKeys.toFile().setWritable(true, true);
+
+            int sshPort;
+            try (java.net.ServerSocket ss = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                sshPort = ss.getLocalPort();
+            }
+
+            Path pidFile = sshDir.resolve("sshd.pid");
+            Path sshdConfig = sshDir.resolve("sshd_config");
+            Files.writeString(sshdConfig, String.join("\n",
+                    "Port " + sshPort,
+                    "ListenAddress 127.0.0.1",
+                    "HostKey " + hostKey,
+                    "AuthorizedKeysFile " + authKeys,
+                    "PubkeyAuthentication yes",
+                    "PasswordAuthentication no",
+                    "KbdInteractiveAuthentication no",
+                    "UsePAM no",
+                    "StrictModes no",
+                    "PidFile " + pidFile,
+                    "LogLevel ERROR",
+                    ""
+            ), StandardCharsets.UTF_8);
+
+            sshdProc = new ProcessBuilder(
+                    sshdBin.toString(), "-D", "-e", "-f", sshdConfig.toString()
+            ).redirectErrorStream(true).start();
+
+            // Wait up to 3s for sshd to accept TCP connections
+            boolean listening = false;
+            long waitDeadline = System.currentTimeMillis() + 3_000L;
+            while (System.currentTimeMillis() < waitDeadline) {
+                try (java.net.Socket probe = new java.net.Socket("127.0.0.1", sshPort)) {
+                    listening = true;
+                    break;
+                } catch (Exception ignored) {
+                    Thread.sleep(50);
+                }
+            }
+            assertTrue(listening, "Local ephemeral sshd started listening on 127.0.0.1:" + sshPort);
+
+            // Populate simulated remote server directory tree
+            Path remoteProjectsRoot = Files.createDirectories(tempRoot.resolve("remote-fs/projects"));
+            Path remoteRepo = Files.createDirectories(remoteProjectsRoot.resolve("payments-api"));
+            Files.writeString(remoteRepo.resolve("pyproject.toml"), "[project]\nname = 'payments-api'\n", StandardCharsets.UTF_8);
+            String origBilling = "def charge(cents):\n    return cents\n";
+            Files.writeString(remoteRepo.resolve("billing.py"), origBilling, StandardCharsets.UTF_8);
+            Files.createDirectories(remoteRepo.resolve("sub"));
+            Files.writeString(remoteRepo.resolve("sub/tax.py"), "RATE = 0.1\n", StandardCharsets.UTF_8);
+            Files.writeString(remoteRepo.resolve(".env"), "STRIPE_SECRET=sk_live_secret\n", StandardCharsets.UTF_8);
+            Files.writeString(remoteRepo.resolve(".env.example"), "STRIPE_SECRET=sk_test_example\n", StandardCharsets.UTF_8);
+            Files.createDirectories(remoteRepo.resolve("node_modules/pkg"));
+            Files.writeString(remoteRepo.resolve("node_modules/pkg/index.js"), "module.exports = {}\n", StandardCharsets.UTF_8);
+
+            try (SshMountService sshService = new SshMountService(cfgDir.resolve("mounts"))) {
+                StudioWorkspaceService wsService = new StudioWorkspaceService(sshService);
+
+                SshMountService.SshMountProfile sshProfile = new SshMountService.SshMountProfile();
+                sshProfile.host = "127.0.0.1";
+                sshProfile.port = sshPort;
+                sshProfile.user = System.getProperty("user.name", "");
+                sshProfile.remotePath = remoteProjectsRoot.toString();
+                sshProfile.identityFile = clientKey.toString();
+                sshProfile.knownHostsFile = sshDir.resolve("known_hosts").toString();
+                sshProfile.strictHostKeyChecking = false;
+                sshProfile.mountMode = SshMountService.MountMode.OPENSSH_MIRROR;
+
+                // A. Browse remote directories & detect [repo]
+                SshMountService.RemoteBrowseResult browseRes =
+                        sshService.browseRemoteDirectories(sshProfile, null, remoteProjectsRoot.toString());
+                assertTrue(browseRes.error() == null, "browseRemoteDirectories succeeded: " + browseRes.error());
+                assertEquals(1, browseRes.directories().size(), "Remote browse found payments-api subfolder");
+                assertEquals("payments-api", browseRes.directories().get(0).name(), "Subfolder name is payments-api");
+                assertTrue(browseRes.directories().get(0).isRepoRoot(), "payments-api detected as [repo] via pyproject.toml");
+
+                // B. Test connection & Mount remote directory
+                sshProfile.remotePath = browseRes.directories().get(0).path();
+                SshMountService.SshTestResult testRes = sshService.testConnection(sshProfile, null);
+                assertTrue(testRes.success(), "SSH testConnection succeeded: " + testRes.message());
+
+                SshMountService.MountOutcome mountOut = sshService.mount(sshProfile, null, null);
+                assertTrue(mountOut.success() && mountOut.mount() != null, "SSH mount succeeded: " + mountOut.message());
+                Path localMount = mountOut.mount().localMountDir();
+                assertEquals(4, mountOut.mount().syncedFileCount(),
+                        "Synced pyproject.toml, billing.py, sub/tax.py, and .env.example while excluding .env and node_modules");
+                assertTrue(!Files.exists(localMount.resolve(".env")), "Remote .env never mirrored locally");
+                assertTrue(!Files.exists(localMount.resolve("node_modules")), "Remote node_modules never mirrored locally");
+                assertEquals(null, wsService.validateWorkspaceRoot(localMount.toString()),
+                        "Mounted SSH directory passes StudioWorkspaceService & WorkspacePathService validation");
+
+                // C. Native Desktop Frame active SSH mount header state & optional screenshot
+                if (!java.awt.GraphicsEnvironment.isHeadless()) {
+                    final TriModelDesktopFrame[] sshFrame = new TriModelDesktopFrame[1];
+                    javax.swing.SwingUtilities.invokeAndWait(() -> {
+                        TriModelDesktopFrame f = new TriModelDesktopFrame(store, wsService, sshService, null);
+                        f.setSize(1340, 820);
+                        f.setVisible(true);
+                        f.activateMountedOrRestoreLocalWorkspace();
+                        sshFrame[0] = f;
+                    });
+                    assertEquals(localMount.toRealPath().toString(), store.getWorkspaceRoot(),
+                            "Desktop frame switched active workspace to mounted SSH directory");
+
+                    String shotDirProp = System.getProperty("trimodel.screenshot.dir", "").trim();
+                    if (!shotDirProp.isEmpty()) {
+                        Thread.sleep(150);
+                        Path shotDir = Files.createDirectories(Path.of(shotDirProp));
+                        javax.swing.SwingUtilities.invokeAndWait(() ->
+                                saveComponentSnapshot(sshFrame[0].getRootPane(), shotDir.resolve("desktop_ssh_mounted_dark.png")));
+                    }
+                    javax.swing.SwingUtilities.invokeAndWait(() -> sshFrame[0].dispose());
+                    // Re-mount since window close hook cleanly unmounts on windowClosing/dispose if triggered;
+                    // note dispose() alone does not fire windowClosing, so mount remains active!
+                }
+
+                // D. Write-through Apply over SSH (modifies billing.py + creates sub/receipt.py on remote server)
+                String updatedBilling = "def charge(cents: int) -> int:\n    if cents < 0:\n        raise ValueError('negative')\n    return cents\n";
+                String newReceipt = "def format_receipt(cents: int) -> str:\n    return f'${cents / 100:.2f}'\n";
+                StudioWorkspaceService.ApplyOutcome applyOut = wsService.applyChanges(localMount.toString(), List.of(
+                        new StudioWorkspaceService.FileWriteRequest("billing.py", updatedBilling),
+                        new StudioWorkspaceService.FileWriteRequest("sub/receipt.py", newReceipt)
+                ));
+                assertTrue(applyOut.success(), "Write-through SSH applyChanges succeeded: " + applyOut.error());
+                assertEquals(updatedBilling, Files.readString(remoteRepo.resolve("billing.py"), StandardCharsets.UTF_8),
+                        "Remote SSH billing.py updated atomically over SSH");
+                assertEquals(newReceipt, Files.readString(remoteRepo.resolve("sub/receipt.py"), StandardCharsets.UTF_8),
+                        "Remote SSH sub/receipt.py created over SSH");
+
+                // E. Write-through Undo over SSH (restores billing.py + deletes sub/receipt.py on remote server)
+                StudioWorkspaceService.UndoOutcome undoOut = wsService.undoLastApply();
+                assertTrue(undoOut.success(), "Write-through SSH undoLastApply succeeded: " + undoOut.error());
+                assertEquals(origBilling, Files.readString(remoteRepo.resolve("billing.py"), StandardCharsets.UTF_8),
+                        "Remote SSH billing.py restored byte-for-byte after Undo");
+                assertTrue(!Files.exists(remoteRepo.resolve("sub/receipt.py")),
+                        "Remote SSH sub/receipt.py removed after Undo");
+
+                // F. Remote Sync pulls external server edits into local mounted workspace
+                String serverSideEdit = "def charge(cents):\n    # edited directly on remote host\n    return cents\n";
+                Files.writeString(remoteRepo.resolve("billing.py"), serverSideEdit, StandardCharsets.UTF_8);
+                SshMountService.MountOutcome syncOut = sshService.syncFromRemote(null);
+                assertTrue(syncOut.success(), "syncFromRemote succeeded: " + syncOut.message());
+                assertEquals(serverSideEdit, Files.readString(localMount.resolve("billing.py"), StandardCharsets.UTF_8),
+                        "Local mounted billing.py refreshed with server-side edit");
+
+                // G. Clean Unmount removes ephemeral mirror directory
+                sshService.unmountCurrent();
+                assertTrue(sshService.getActiveMount() == null, "Active SSH mount cleared after unmount");
+                assertTrue(!Files.exists(localMount), "Ephemeral local SSH mirror directory removed on unmount");
+            }
+        } finally {
+            if (sshdProc != null) {
+                sshdProc.destroyForcibly();
+                sshdProc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void runKeygen(String sshKeygenBin, Path keyPath) throws Exception {
+        Process p = new ProcessBuilder(sshKeygenBin, "-t", "ed25519", "-N", "", "-f", keyPath.toString(), "-q").start();
+        assertTrue(p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0,
+                "ssh-keygen generated test key: " + keyPath);
+    }
+
+    private static void writeTarTestEntry(
+            java.io.ByteArrayOutputStream out,
+            String name,
+            byte typeFlag,
+            byte[] content
+    ) throws java.io.IOException {
+        byte[] header = new byte[512];
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(nameBytes, 0, header, 0, Math.min(nameBytes.length, 100));
+        writeOctal(header, 100, 8, 0644);
+        writeOctal(header, 108, 8, 1000);
+        writeOctal(header, 116, 8, 1000);
+        writeOctal(header, 124, 12, content.length);
+        writeOctal(header, 136, 12, System.currentTimeMillis() / 1000L);
+        java.util.Arrays.fill(header, 148, 156, (byte) ' ');
+        header[156] = typeFlag;
+        System.arraycopy("ustar\0".getBytes(StandardCharsets.US_ASCII), 0, header, 257, 6);
+        System.arraycopy("00".getBytes(StandardCharsets.US_ASCII), 0, header, 263, 2);
+        long sum = 0;
+        for (byte b : header) {
+            sum += (b & 0xFF);
+        }
+        writeOctal(header, 148, 7, sum);
+        header[155] = (byte) ' ';
+        out.write(header);
+        if (content.length > 0) {
+            out.write(content);
+            int rem = content.length % 512;
+            if (rem != 0) {
+                out.write(new byte[512 - rem]);
+            }
+        }
+    }
+
+    private static void writeOctal(byte[] buf, int offset, int len, long value) {
+        String oct = Long.toOctalString(value);
+        int digits = len - 1;
+        String padded = "0".repeat(Math.max(0, digits - oct.length())) + oct;
+        byte[] bytes = padded.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(bytes, 0, buf, offset, Math.min(bytes.length, digits));
+        buf[offset + digits] = 0;
+    }
+
+    private static void saveComponentSnapshot(java.awt.Component comp, Path outPng) {
+        try {
+            int w = Math.max(1, comp.getWidth());
+            int h = Math.max(1, comp.getHeight());
+            java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            java.awt.Graphics2D g2 = img.createGraphics();
+            comp.paint(g2);
+            g2.dispose();
+            javax.imageio.ImageIO.write(img, "PNG", outPng.toFile());
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to capture desktop snapshot: " + e.getMessage(), e);
+        }
     }
 
     private static ModelClient stub(ModelProviderType type, java.util.function.Function<ModelRequest, String> fn) {

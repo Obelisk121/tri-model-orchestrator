@@ -3,9 +3,9 @@ package io.github.obelisk121.trimodel.provider;
 import io.github.obelisk121.trimodel.auth.OAuthSessionStore;
 import io.github.obelisk121.trimodel.model.ConnectionMode;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
+import io.github.obelisk121.trimodel.settings.OrchestratorSettingsView;
 import io.github.obelisk121.trimodel.settings.ProviderConfig;
 import io.github.obelisk121.trimodel.settings.SecretStorageService;
-import io.github.obelisk121.trimodel.settings.TriModelSettings;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -279,7 +279,7 @@ public final class EnvironmentAutoDetector {
      * Runs conservative first-launch auto-detection once on fresh installations (never overwrites
      * providers that already have stored API keys, active OAuth sessions, or explicit models).
      */
-    public EnvironmentReport applyFirstRunAutoDetect(TriModelSettings settings, BooleanSupplier isCancelled) {
+    public EnvironmentReport applyFirstRunAutoDetect(OrchestratorSettingsView settings, BooleanSupplier isCancelled) {
         Map<ModelProviderType, ProviderConfig> current = new EnumMap<>(ModelProviderType.class);
         for (ModelProviderType type : ModelProviderType.values()) {
             current.put(type, settings.getProviderConfig(type).copy());

@@ -2,7 +2,6 @@ package io.github.obelisk121.trimodel.auth;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.intellij.ide.BrowserUtil;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.obelisk121.trimodel.model.ModelProviderType;
@@ -180,7 +179,7 @@ public final class OAuthPkceService {
     ) {
         BooleanSupplier cancel = isCancelled == null ? () -> false : isCancelled;
         Consumer<String> status = statusCallback == null ? s -> {} : statusCallback;
-        Consumer<String> openBrowser = browserOpener == null ? BrowserUtil::browse : browserOpener;
+        Consumer<String> openBrowser = browserOpener == null ? BrowserOpener::open : browserOpener;
 
         String clientId = config.effectiveOAuthClientId();
         if (clientId.isBlank()) {

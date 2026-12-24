@@ -508,7 +508,7 @@ public final class QuickSetupDialog extends DialogWrapper {
             runAsync(() -> {
                 ModelClient client = ModelClientFactory.createClient(type, cfg, key);
                 ModelResponse resp = client.generate(
-                        new ModelRequest("Reply with exactly: OK", "Health check. Reply OK.", List.of(), 64, 30),
+                        new ModelRequest("Reply with exactly: OK", "Health check. Reply OK.", List.of(), 1024, 30),
                         () -> false
                 );
                 SwingUtilities.invokeLater(() -> {
