@@ -42,11 +42,6 @@ public final class OAuthPkceService {
     public static final String CALLBACK_PATH = "/callback";
     private static final int AUTH_TIMEOUT_SECONDS = 180;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(20))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .proxy(ProxySelector.getDefault())
-            .build();
 
     @FunctionalInterface
     public interface FormPostFunction {
@@ -432,31 +427,13 @@ public final class OAuthPkceService {
             int timeoutSeconds,
             BooleanSupplier isCancelled
     ) {
-        long startNanos = System.nanoTime();
-        if (isCancelled != null && isCancelled.getAsBoolean()) {
-            return new HttpTransport.HttpResult(0, "", 0, true, "Cancelled");
-        }
-        try {
-            String body = encodeForm(formParams);
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(Math.max(10, timeoutSeconds)))
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
-                    .build();
-            HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            return new HttpTransport.HttpResult(response.statusCode(), response.body(), latencyMs, false, null);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            return new HttpTransport.HttpResult(0, "", latencyMs, true, "Interrupted");
-        } catch (Exception e) {
-            long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            return new HttpTransport.HttpResult(0, "", latencyMs, false,
-                    "Network error calling OAuth token endpoint: " + e.getMessage());
-        }
+        return HttpTransport.postFormEncoded(
+                url,
+                Map.of(),
+                encodeForm(formParams),
+                timeoutSeconds,
+                isCancelled
+        );
     }
 
     static String encodeForm(Map<String, String> params) {

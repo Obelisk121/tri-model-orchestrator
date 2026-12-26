@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Automatic & Manual Self-Healing Request Supervisor (`SelfHealingSupervisor`, `FlightDeckMonitorPanel`):**
   - Automatically retries transient errors, stalls, and crawl timeouts with a bounded anti-crawl prompt (pre-attaching a compact workspace snapshot inline), maintains a per-run circuit breaker, and fails over failed audit/review/chair stages to a verified healthy peer model (`Gemini` / `ChatGPT`).
   - Added the live **`FlightDeckMonitorPanel`** above the output tabs (`▸ SENDING` → `✓ DELIVERED` → `● ACKED` → `● ACTIVE` / `↻ HEALING` / `⇄ FAILOVER` → `✓ DONE`, `KB`, `hb Xs ago`, and per-stage **`↻ Self-Heal`** button) plus real-time partial output streaming inside `Timeline` and per-provider tabs.
+- **Self-Healing SSH Remote Mount Sync & Universal Service Retry Resilience (`SshMountService`, `DesktopDialogs`, `HttpTransport`, `OAuthPkceService`, `ModelDiscoveryService`, `CliModelClient`, `GitWorktreeService`):**
+  - Replaced the unfiltered `|| tar -cf - .` SSH mirror fallback with a 3-strategy Git-aware compressed `.tar.gz` streaming sync (pruning custom `.venv*`, `venv*`, `.terraform`, `.tox`, `.cache`, `logs`, and secrets), activity-heartbeat stall detection, `-o ControlMaster=no -o ControlPath=none` multiplex-socket self-healing, batched atomic write-through sync, non-blocking mount-state reads, live byte-transfer progress, and instant cooperative `Stop` cancellation in `DesktopDialogs`.
+  - Added bounded transient retry, `Retry-After` handling, and HTTP/2 → HTTP/1.1 connection downgrade self-healing to `HttpTransport` (and `OAuthPkceService`), CLI cold-start retry + last-known-good cached recovery to `ModelDiscoveryService` and `CliModelClient.checkCliAuthStatus`, and orphaned worktree `prune` + locked worktree unlock + `.git/index.lock` retry recovery to `GitWorktreeService`.
 
 ## [1.6.3] - 2026-11-30
 

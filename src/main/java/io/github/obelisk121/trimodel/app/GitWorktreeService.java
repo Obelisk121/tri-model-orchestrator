@@ -331,12 +331,17 @@ public final class GitWorktreeService {
         }
 
         String baseCommit = status.headFull();
-        GitCmdResult branchCheck = runGit(mainRoot, 5, "show-ref", "--verify", "--quiet", "refs/heads/" + branch);
-        GitCmdResult addRes;
-        if (branchCheck.exitCode() == 0) {
-            addRes = runGit(mainRoot, 20, "worktree", "add", targetDir.toString(), branch);
-        } else {
-            addRes = runGit(mainRoot, 20, "worktree", "add", "-b", branch, targetDir.toString(), baseCommit);
+        GitCmdResult addRes = attemptAddWorktree(mainRoot, branch, targetDir, baseCommit, false);
+
+        // Self-heal stale/orphaned worktree metadata (e.g. deleted worktree folder still registered in .git/worktrees)
+        if (addRes.launchError() == null && addRes.exitCode() != 0) {
+            String combinedErr = (addRes.stderr() + "\n" + addRes.stdoutUtf8()).toLowerCase(Locale.ROOT);
+            if (combinedErr.contains("worktree") || combinedErr.contains("already registered")
+                    || combinedErr.contains("already checked out") || combinedErr.contains("already used by")) {
+                runGit(mainRoot, 8, "worktree", "prune");
+                boolean forceMissingRegistered = combinedErr.contains("missing but already registered");
+                addRes = attemptAddWorktree(mainRoot, branch, targetDir, baseCommit, forceMissingRegistered);
+            }
         }
 
         if (addRes.launchError() != null) {
@@ -358,6 +363,26 @@ public final class GitWorktreeService {
         WorktreeInfo fallbackInfo = new WorktreeInfo(canonTarget.toString(), branch, status.headShort(), false, false, 0);
         return new CreateWorktreeResult(true, fallbackInfo,
                 "Created isolated Git worktree '" + branch + "' at " + canonTarget);
+    }
+
+    private static GitCmdResult attemptAddWorktree(
+            Path mainRoot,
+            String branch,
+            Path targetDir,
+            String baseCommit,
+            boolean forceRegistered
+    ) {
+        GitCmdResult branchCheck = runGit(mainRoot, 5, "show-ref", "--verify", "--quiet", "refs/heads/" + branch);
+        if (branchCheck.exitCode() == 0) {
+            if (forceRegistered) {
+                return runGit(mainRoot, 20, "worktree", "add", "--force", targetDir.toString(), branch);
+            }
+            return runGit(mainRoot, 20, "worktree", "add", targetDir.toString(), branch);
+        }
+        if (forceRegistered) {
+            return runGit(mainRoot, 20, "worktree", "add", "--force", "-b", branch, targetDir.toString(), baseCommit);
+        }
+        return runGit(mainRoot, 20, "worktree", "add", "-b", branch, targetDir.toString(), baseCommit);
     }
 
     /**
@@ -544,11 +569,16 @@ public final class GitWorktreeService {
             return "Cannot remove the main Git checkout.";
         }
         GitCmdResult rmRes = runGit(mainDir, 15, "worktree", "remove", "--force", wtDir.toString());
+        if (rmRes.launchError() == null && rmRes.exitCode() != 0) {
+            // Self-heal locked or partially deleted worktrees via unlock + double --force + prune
+            runGit(mainDir, 6, "worktree", "unlock", wtDir.toString());
+            rmRes = runGit(mainDir, 15, "worktree", "remove", "--force", "--force", wtDir.toString());
+        }
         runGit(mainDir, 6, "worktree", "prune");
         if (rmRes.launchError() != null) {
             return "Failed to remove worktree: " + rmRes.launchError();
         }
-        if (rmRes.exitCode() != 0) {
+        if (rmRes.exitCode() != 0 && Files.exists(wtDir)) {
             String err = rmRes.stderr().isBlank() ? rmRes.stdoutUtf8().trim() : rmRes.stderr().trim();
             return "git worktree remove failed: " + (err.isBlank() ? "exit code " + rmRes.exitCode() : err);
         }
@@ -607,6 +637,31 @@ public final class GitWorktreeService {
     }
 
     private static GitCmdResult runGit(Path workingDir, int timeoutSeconds, String... gitArgs) {
+        GitCmdResult last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            last = runGitSingleAttempt(workingDir, timeoutSeconds, gitArgs);
+            if (last.exitCode() == 0 || last.launchError() != null) {
+                return last;
+            }
+            String errLower = (last.stderr() + " " + last.stdoutUtf8()).toLowerCase(Locale.ROOT);
+            boolean transientLockContention = errLower.contains("index.lock")
+                    || errLower.contains("another git process seems to be running")
+                    || errLower.contains("cannot lock ref")
+                    || errLower.contains("unable to create") && errLower.contains(".lock");
+            if (!transientLockContention || attempt == 2) {
+                return last;
+            }
+            try {
+                Thread.sleep(200L * (attempt + 1));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return last;
+            }
+        }
+        return last;
+    }
+
+    private static GitCmdResult runGitSingleAttempt(Path workingDir, int timeoutSeconds, String... gitArgs) {
         List<String> cmd = new ArrayList<>(gitArgs.length + 3);
         cmd.add("git");
         if (workingDir != null) {

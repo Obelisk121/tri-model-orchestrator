@@ -597,6 +597,10 @@ public final class CliModelClient implements ModelClient {
         String binName = (executable == null || executable.isBlank())
                 ? type.getDefaultCliExecutable() : executable.trim();
         String resolved = resolveExecutable(binName);
+        if (resolved != null && !Files.isExecutable(Path.of(resolved))) {
+            invalidatePathCache();
+            resolved = resolveExecutable(binName);
+        }
         if (resolved == null) {
             return new CliAuthStatus(false, "", AuthState.NOT_INSTALLED,
                     binName + " CLI not installed");
@@ -604,7 +608,7 @@ public final class CliModelClient implements ModelClient {
 
         String canonical = canonicalCliName(binName);
         if ("claude".equals(canonical)) {
-            CliCommandResult res = runUtilityCommand(resolved, List.of("auth", "status", "--json"), 6, () -> false);
+            CliCommandResult res = runAuthProbeWithSelfHealing(binName, resolved, List.of("auth", "status", "--json"), 6, 12);
             if (res.launchError() == null && !res.stdout().isBlank()) {
                 try {
                     String cleaned = stripAnsiAndControl(res.stdout()).trim();
@@ -632,7 +636,7 @@ public final class CliModelClient implements ModelClient {
         }
 
         if ("codex".equals(canonical)) {
-            CliCommandResult res = runUtilityCommand(resolved, List.of("login", "status"), 6, () -> false);
+            CliCommandResult res = runAuthProbeWithSelfHealing(binName, resolved, List.of("login", "status"), 6, 12);
             if (res.launchError() == null) {
                 String combined = stripAnsiAndControl((res.stdout() + "\n" + res.stderr())).trim();
                 if (res.exitCode() == 0 && combined.toLowerCase(Locale.ROOT).contains("logged in")) {
@@ -649,7 +653,7 @@ public final class CliModelClient implements ModelClient {
         }
 
         if ("agy".equals(canonical)) {
-            CliCommandResult res = runUtilityCommand(resolved, List.of("models"), 10, () -> false);
+            CliCommandResult res = runAuthProbeWithSelfHealing(binName, resolved, List.of("models"), 10, 16);
             if (res.launchError() == null && res.exitCode() == 0) {
                 List<ModelDiscoveryService.DiscoveredModel> models =
                         ModelDiscoveryService.parseAgyCliModelsText(res.stdout(), type);
@@ -670,6 +674,29 @@ public final class CliModelClient implements ModelClient {
         }
 
         return new CliAuthStatus(true, resolved, AuthState.UNKNOWN, binName + " CLI ready");
+    }
+
+    private static CliCommandResult runAuthProbeWithSelfHealing(
+            String binName,
+            String resolvedExe,
+            List<String> args,
+            int initialTimeoutSeconds,
+            int retryTimeoutSeconds
+    ) {
+        CliCommandResult first = runUtilityCommand(resolvedExe, args, initialTimeoutSeconds, () -> false);
+        if (!first.timedOut() && first.launchError() == null) {
+            return first;
+        }
+        invalidatePathCache();
+        String refreshed = resolveExecutable(binName);
+        String targetExe = (refreshed != null && !refreshed.isBlank()) ? refreshed : resolvedExe;
+        try {
+            Thread.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return first;
+        }
+        return runUtilityCommand(targetExe, args, retryTimeoutSeconds, () -> false);
     }
 
     public static boolean supportsCliLogout(ModelProviderType type, String executable) {

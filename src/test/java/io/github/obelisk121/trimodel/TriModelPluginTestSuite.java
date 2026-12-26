@@ -107,6 +107,7 @@ public final class TriModelPluginTestSuite {
         runTest("Request Delivery/ACK, Startup-Stall Watchdog, Self-Healing Supervisor & Persistent Chat History", TriModelPluginTestSuite::testPersistentChatHistoryStallWatchdogAndSelfHealingFailover);
         runTest("Security & Audit Hardening (#1-#12: CLI isolation, review integrity, truncation, web/HTTP/path guards, test stage & cache cost)", TriModelPluginTestSuite::testSecurityAndAuditHardeningSuite);
         runTest("Memory & Streaming Performance (ANSI fast-path, NDJSON tool_result filtering, CLI cache tokens, compact history & lazy Swing DOM)", TriModelPluginTestSuite::testMemoryAndStreamingPerformanceOptimizations);
+        runTest("Universal Method Self-Healing & SSH Sync Resilience (tar.gz, multi-strategy SSH sync, mux bypass, cancel, HTTP/OAuth retry, discovery & worktree prune)", TriModelPluginTestSuite::testUniversalMethodSelfHealingAndSshSyncResilience);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -3730,6 +3731,308 @@ public final class TriModelPluginTestSuite {
                     "SavedTurn deduplicates providerMarkdown when stages list already holds stage outputs");
             assertEquals(1, savedTurn.toStageResults().size(), "Reloaded turn preserves full StageResult list");
         } finally {
+            try (var walk = Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void testUniversalMethodSelfHealingAndSshSyncResilience() throws Exception {
+        Path tempRoot = Files.createTempDirectory("trimodel-universal-self-heal-");
+        com.sun.net.httpserver.HttpServer httpServer = null;
+        try {
+            // 1. SshMountService.extractSafeTarBytes: transparent GZIP (.tar.gz) + custom .venv-* / .terraform / secret filtering
+            Path tarGzTarget = Files.createDirectories(tempRoot.resolve("targz-extract"));
+            java.io.ByteArrayOutputStream rawTar = new java.io.ByteArrayOutputStream();
+            writeTarTestEntry(rawTar, "app/deploy.py", (byte) '0',
+                    "def deploy():\n    return 'ok'\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(rawTar, ".venv-prod/lib/python3.12/site.py", (byte) '0',
+                    "# huge virtualenv file\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(rawTar, ".terraform/providers/aws", (byte) '0',
+                    "# terraform cache\n".getBytes(StandardCharsets.UTF_8));
+            writeTarTestEntry(rawTar, ".env.production", (byte) '0',
+                    "DB_PASS=secret\n".getBytes(StandardCharsets.UTF_8));
+            rawTar.write(new byte[1024]);
+
+            java.io.ByteArrayOutputStream gzBuf = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(gzBuf)) {
+                gzos.write(rawTar.toByteArray());
+            }
+            int gzExtracted = SshMountService.extractSafeTarBytes(gzBuf.toByteArray(), tarGzTarget);
+            assertEquals(1, gzExtracted, "extractSafeTarBytes transparently decompresses .tar.gz and prunes .venv-prod/.terraform/.env.production");
+            assertTrue(Files.isRegularFile(tarGzTarget.resolve("app/deploy.py")), "app/deploy.py extracted from .tar.gz");
+            assertTrue(!Files.exists(tarGzTarget.resolve(".venv-prod")), ".venv-prod excluded from .tar.gz extraction");
+            assertTrue(!Files.exists(tarGzTarget.resolve(".terraform")), ".terraform excluded from .tar.gz extraction");
+            assertTrue(!Files.exists(tarGzTarget.resolve(".env.production")), ".env.production excluded from .tar.gz extraction");
+
+            // 2. SshMountService multi-strategy sync self-healing, ControlMaster mux bypass, write-through retry & fast Cancel
+            Path simulatedRemoteRepo = Files.createDirectories(tempRoot.resolve("python-deploy-platform"));
+            Files.createDirectories(simulatedRemoteRepo.resolve("src"));
+            Files.writeString(simulatedRemoteRepo.resolve("src/main.py"), "print('waypost-home')\n", StandardCharsets.UTF_8);
+            Files.writeString(simulatedRemoteRepo.resolve("README.md"), "# Python Deploy Platform\n", StandardCharsets.UTF_8);
+            Files.createDirectories(simulatedRemoteRepo.resolve(".venv-devops/lib"));
+            Files.writeString(simulatedRemoteRepo.resolve(".venv-devops/lib/pkg.py"), "x = 1\n", StandardCharsets.UTF_8);
+            Files.createDirectories(simulatedRemoteRepo.resolve(".terraform"));
+            Files.writeString(simulatedRemoteRepo.resolve(".terraform/lock.json"), "{}\n", StandardCharsets.UTF_8);
+            Files.writeString(simulatedRemoteRepo.resolve(".env"), "API_TOKEN=top_secret\n", StandardCharsets.UTF_8);
+
+            Path stateDir = Files.createDirectories(tempRoot.resolve("ssh-fault-state"));
+            Path fakeSsh = tempRoot.resolve("fake-ssh.sh");
+            String fakeSshScript = String.join("\n",
+                    "#!/usr/bin/env bash",
+                    "STATE_DIR=" + SshMountService.posixSingleQuote(stateDir.toString()),
+                    "BYPASS_MUX=0",
+                    "REMOTE_CMD=\"\"",
+                    "for arg in \"$@\"; do",
+                    "  if [[ \"$arg\" == *\"ControlMaster=no\"* ]]; then BYPASS_MUX=1; fi",
+                    "  REMOTE_CMD=\"$arg\"",
+                    "done",
+                    "# Mode A: hang simulation for cooperative Cancel verification",
+                    "if [ -f \"$STATE_DIR/hang_mode\" ]; then",
+                    "  sleep 30",
+                    "  exit 0",
+                    "fi",
+                    "# Fault 1: first connection without ControlMaster=no fails with stale mux broken pipe",
+                    "if [ \"$BYPASS_MUX\" -eq 0 ] && [ ! -f \"$STATE_DIR/mux_failed_once\" ]; then",
+                    "  touch \"$STATE_DIR/mux_failed_once\"",
+                    "  echo 'mux_client_request_session: read from master failed: Broken pipe' >&2",
+                    "  exit 255",
+                    "fi",
+                    "# Fault 2: Strategy 1 (python3 -c) fails on remote host so Strategy 2 POSIX tar+gzip self-heals",
+                    "if [[ \"$REMOTE_CMD\" == *\"python3 -c\"* ]]; then",
+                    "  echo 'python3: simulated remote strategy-1 failure' >&2",
+                    "  exit 127",
+                    "fi",
+                    "# Fault 3: first write-through batch push fails once transiently before self-healing",
+                    "if [[ \"$REMOTE_CMD\" == *\"tar -xf -\"* ]] && [ ! -f \"$STATE_DIR/write_failed_once\" ]; then",
+                    "  touch \"$STATE_DIR/write_failed_once\"",
+                    "  echo 'Connection reset by peer' >&2",
+                    "  exit 255",
+                    "fi",
+                    "exec /bin/sh -c \"$REMOTE_CMD\""
+            ) + "\n";
+            Files.writeString(fakeSsh, fakeSshScript, StandardCharsets.UTF_8);
+            fakeSsh.toFile().setExecutable(true, true);
+
+            try (SshMountService faultSshService = new SshMountService(tempRoot.resolve("mounts"))) {
+                faultSshService.setSshExecutableOverride(fakeSsh.toString());
+                StudioWorkspaceService faultWsService = new StudioWorkspaceService(faultSshService);
+
+                SshMountService.SshMountProfile profile = new SshMountService.SshMountProfile();
+                profile.label = "waypost-home";
+                profile.host = "home-devops";
+                profile.user = "otari";
+                profile.port = 22;
+                profile.remotePath = simulatedRemoteRepo.toString();
+                profile.mountMode = SshMountService.MountMode.OPENSSH_MIRROR;
+
+                List<String> progressNotes = java.util.Collections.synchronizedList(new ArrayList<>());
+                SshMountService.MountOutcome healedMount = faultSshService.mount(profile, null, progressNotes::add);
+                assertTrue(healedMount.success() && healedMount.mount() != null,
+                        "SSH mount self-healed across stale ControlMaster mux + Strategy 1 failure: " + healedMount.message());
+                assertEquals(2, healedMount.mount().syncedFileCount(),
+                        "Strategy 2 synced src/main.py & README.md while pruning .venv-devops, .terraform, and .env");
+                assertTrue(progressNotes.stream().anyMatch(n -> n.toLowerCase(java.util.Locale.ROOT).contains("self-healing")),
+                        "Progress notes reported self-healing fallback: " + progressNotes);
+
+                Path mountedLocalDir = healedMount.mount().localMountDir();
+                assertTrue(Files.isRegularFile(mountedLocalDir.resolve("src/main.py")), "Mounted src/main.py present");
+                assertTrue(!Files.exists(mountedLocalDir.resolve(".venv-devops")), ".venv-devops pruned on remote");
+                assertTrue(!Files.exists(mountedLocalDir.resolve(".env")), ".env pruned on remote");
+
+                // Multi-file write-through self-healing after simulated Connection reset
+                StudioWorkspaceService.ApplyOutcome pushOutcome = faultWsService.applyChanges(
+                        mountedLocalDir.toString(),
+                        List.of(
+                                new StudioWorkspaceService.FileWriteRequest("src/main.py", "print('healed-v2')\n"),
+                                new StudioWorkspaceService.FileWriteRequest("src/health.py", "STATUS = 'healthy'\n")
+                        )
+                );
+                assertTrue(pushOutcome.success(), "Write-through SSH apply self-healed after transient reset: " + pushOutcome.error());
+                assertEquals("print('healed-v2')\n",
+                        Files.readString(simulatedRemoteRepo.resolve("src/main.py"), StandardCharsets.UTF_8),
+                        "Remote src/main.py updated after write-through self-heal");
+                assertEquals("STATUS = 'healthy'\n",
+                        Files.readString(simulatedRemoteRepo.resolve("src/health.py"), StandardCharsets.UTF_8),
+                        "Remote src/health.py created after write-through self-heal");
+
+                // Cooperative Cancel aborts hanging SSH process in < 3s (never blocks 120s)
+                Files.writeString(stateDir.resolve("hang_mode"), "1", StandardCharsets.UTF_8);
+                AtomicBoolean cancelSsh = new AtomicBoolean(false);
+                long cancelStartMs = System.currentTimeMillis();
+                Thread cancelTrigger = new Thread(() -> {
+                    try {
+                        Thread.sleep(220);
+                    } catch (InterruptedException ignored) {
+                    }
+                    cancelSsh.set(true);
+                });
+                cancelTrigger.setDaemon(true);
+                cancelTrigger.start();
+
+                SshMountService.SshTestResult cancelledTest =
+                        faultSshService.testConnection(profile, null, cancelSsh::get);
+                long cancelElapsedMs = System.currentTimeMillis() - cancelStartMs;
+                assertTrue(!cancelledTest.success() && cancelElapsedMs < 4_000L,
+                        "Cooperative SSH cancellation terminated hung SSH process in " + cancelElapsedMs + "ms");
+            }
+
+            // 3. HttpTransport & OAuthPkceService bounded retry (503/429/socket-drop) + 401 immediate fast-fail
+            AtomicInteger flakyGetHits = new AtomicInteger(0);
+            AtomicInteger flakyOAuthHits = new AtomicInteger(0);
+            AtomicInteger auth401Hits = new AtomicInteger(0);
+
+            httpServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            httpServer.createContext("/flaky", exchange -> {
+                int hit = flakyGetHits.incrementAndGet();
+                if (hit == 1) {
+                    byte[] err = "{\"error\":\"gateway_busy\"}".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(503, err.length);
+                    exchange.getResponseBody().write(err);
+                    exchange.close();
+                    return;
+                }
+                if (hit == 2) {
+                    byte[] err = "{\"error\":\"rate_limited\"}".getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Retry-After", "0.1");
+                    exchange.sendResponseHeaders(429, err.length);
+                    exchange.getResponseBody().write(err);
+                    exchange.close();
+                    return;
+                }
+                byte[] ok = "{\"status\":\"recovered\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, ok.length);
+                exchange.getResponseBody().write(ok);
+                exchange.close();
+            });
+            httpServer.createContext("/oauth-token", exchange -> {
+                int hit = flakyOAuthHits.incrementAndGet();
+                if (hit == 1) {
+                    // Simulate abrupt socket EOF / reset before headers
+                    exchange.close();
+                    return;
+                }
+                byte[] tok = "{\"access_token\":\"tok_self_healed\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, tok.length);
+                exchange.getResponseBody().write(tok);
+                exchange.close();
+            });
+            httpServer.createContext("/auth401", exchange -> {
+                auth401Hits.incrementAndGet();
+                byte[] body = "{\"error\":\"invalid_api_key\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(401, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+            });
+            httpServer.start();
+            int port = httpServer.getAddress().getPort();
+
+            HttpTransport.HttpResult healedHttp = HttpTransport.getJson(
+                    "http://127.0.0.1:" + port + "/flaky", Map.of(), 10, () -> false);
+            assertTrue(healedHttp.is2xx() && healedHttp.body().contains("recovered"),
+                    "HttpTransport self-healed across 503 -> 429 -> 200: " + healedHttp);
+            assertEquals(3, flakyGetHits.get(), "HttpTransport made 3 bounded attempts");
+
+            ProviderConfig oauthCfg = ProviderConfig.defaultsFor(ModelProviderType.CLAUDE);
+            oauthCfg.oauthClientId = "test-client";
+            oauthCfg.oauthTokenUrl = "http://127.0.0.1:" + port + "/oauth-token";
+            OAuthPkceService.AuthResult healedOAuth = new OAuthPkceService().exchangeAuthorizationCode(
+                    ModelProviderType.CLAUDE, oauthCfg, "", "code123", "verifier123",
+                    "http://127.0.0.1:9999/callback", () -> false);
+            assertTrue(healedOAuth.success() && "tok_self_healed".equals(healedOAuth.token().accessToken()),
+                    "OAuthPkceService self-healed across abrupt socket close via HttpTransport HTTP/1.1 fallback: "
+                            + healedOAuth.errorMessage());
+            OAuthSessionStore.clearSession(ModelProviderType.CLAUDE);
+
+            HttpTransport.HttpResult fastFail401 = HttpTransport.getJson(
+                    "http://127.0.0.1:" + port + "/auth401", Map.of(), 10, () -> false);
+            assertEquals(401, fastFail401.statusCode(), "401 returned cleanly");
+            assertEquals(1, auth401Hits.get(), "401 non-retryable auth error fails immediately on attempt 1");
+
+            // 4. ModelDiscoveryService CLI cold-start retry + cached recovery fallback
+            ModelDiscoveryService.clearCache();
+            AtomicInteger cliDiscoveryCalls = new AtomicInteger(0);
+            AtomicBoolean failAllFutureCalls = new AtomicBoolean(false);
+            ModelDiscoveryService resilientDiscovery = new ModelDiscoveryService(
+                    HttpTransport::getJson,
+                    (exe, args, timeout, cancel) -> {
+                        int call = cliDiscoveryCalls.incrementAndGet();
+                        if (failAllFutureCalls.get()) {
+                            return new CliModelClient.CliCommandResult(1, "", "temporary network timeout", false, true, null);
+                        }
+                        if (call == 1) {
+                            return new CliModelClient.CliCommandResult(1, "", "transient daemon startup hiccup", false, false, null);
+                        }
+                        return new CliModelClient.CliCommandResult(0,
+                                "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"display_name\":\"GPT-6.2 Sol\",\"priority\":1}]}",
+                                "", false, false, null);
+                    }
+            );
+            ProviderConfig codexCliCfg = ProviderConfig.defaultsFor(ModelProviderType.CHATGPT);
+            codexCliCfg.connectionMode = ConnectionMode.LOCAL_CLI;
+            codexCliCfg.cliExecutable = "codex";
+
+            ModelDiscoveryService.DiscoveryResult cliHealed = resilientDiscovery.fetchAvailableModels(
+                    ModelProviderType.CHATGPT, codexCliCfg, "", true, () -> false);
+            assertTrue(cliHealed.success() && cliHealed.containsModelId("gpt-6.2-sol"),
+                    "ModelDiscoveryService retried transient CLI startup failure and discovered gpt-6.2-sol");
+            assertEquals(2, cliDiscoveryCalls.get(), "CLI discovery succeeded on self-healing attempt 2");
+
+            failAllFutureCalls.set(true);
+            ModelDiscoveryService.DiscoveryResult cachedRecovery = resilientDiscovery.fetchAvailableModels(
+                    ModelProviderType.CHATGPT, codexCliCfg, "", true, () -> false);
+            assertTrue(cachedRecovery.success() && cachedRecovery.containsModelId("gpt-6.2-sol")
+                            && cachedRecovery.source().contains("cached recovery"),
+                    "ModelDiscoveryService fell back to last-known-good cache during transient outage: " + cachedRecovery.source());
+
+            // 5. GitWorktreeService orphaned worktree registration prune self-healing & locked worktree removal self-healing
+            Path gitRepo = Files.createDirectories(tempRoot.resolve("wt-heal-repo"));
+            runGitForTest(gitRepo, "init");
+            runGitForTest(gitRepo, "config", "user.email", "test@example.com");
+            runGitForTest(gitRepo, "config", "user.name", "TriModel Test");
+            Files.writeString(gitRepo.resolve("app.py"), "print('v1')\n", StandardCharsets.UTF_8);
+            runGitForTest(gitRepo, "add", "app.py");
+            runGitForTest(gitRepo, "commit", "-m", "init");
+
+            GitWorktreeService wtService = new GitWorktreeService(tempRoot.resolve("wt-base"));
+            GitWorktreeService.CreateWorktreeResult wt1 = wtService.createWorktree(gitRepo.toString(), "ai/self-heal-wt");
+            assertTrue(wt1.success() && wt1.worktree() != null, "Initial worktree created: " + wt1.message());
+
+            // Simulate user/OS deleting worktree directory on disk WITHOUT running `git worktree prune`
+            Path orphanedDir = Path.of(wt1.worktree().path());
+            try (var walk = Files.walk(orphanedDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+            assertTrue(!Files.exists(orphanedDir), "Worktree directory deleted behind Git's back");
+
+            // Recreating the same branch worktree should automatically run `git worktree prune` and succeed!
+            GitWorktreeService.CreateWorktreeResult wt2 = wtService.createWorktree(gitRepo.toString(), "ai/self-heal-wt");
+            assertTrue(wt2.success() && wt2.worktree() != null && Files.isDirectory(Path.of(wt2.worktree().path())),
+                    "GitWorktreeService self-healed orphaned worktree registration via prune: " + wt2.message());
+
+            // Lock the worktree (`git worktree lock`) and verify removeWorktree self-heals via unlock + double --force
+            runGitForTest(gitRepo, "worktree", "lock", wt2.worktree().path());
+            String rmErr = wtService.removeWorktree(gitRepo.toString(), wt2.worktree().path());
+            assertEquals(null, rmErr, "GitWorktreeService self-healed locked worktree removal");
+            assertTrue(!Files.exists(Path.of(wt2.worktree().path())), "Locked worktree removed cleanly from disk");
+        } finally {
+            if (httpServer != null) {
+                httpServer.stop(0);
+            }
+            ModelDiscoveryService.clearCache();
             try (var walk = Files.walk(tempRoot)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
                     try {

@@ -165,15 +165,18 @@ public final class ModelDiscoveryService {
         if (mode == ConnectionMode.LOCAL_CLI) {
             String exe = effective.effectiveCliExecutable(type);
             String key = cacheKey(type, mode, exe, "");
-            if (!forceRefresh) {
-                DiscoveryResult cached = CACHE.get(key);
-                if (cached != null && cached.success() && !cached.models().isEmpty()) {
-                    return cached;
-                }
+            DiscoveryResult cached = CACHE.get(key);
+            if (!forceRefresh && cached != null && cached.success() && !cached.models().isEmpty()) {
+                return cached;
             }
             DiscoveryResult fresh = discoverFromCli(type, effective, apiKeyOverride, cancel);
             if (fresh.success() && !fresh.models().isEmpty()) {
                 CACHE.put(key, fresh);
+                return fresh;
+            }
+            if (!cancel.getAsBoolean() && cached != null && cached.success() && !cached.models().isEmpty()
+                    && !isPermanentAuthDiscoveryFailure(fresh.errorMessage())) {
+                return DiscoveryResult.ok(cached.models(), cached.source() + " (cached recovery)");
             }
             return fresh;
         }
@@ -188,16 +191,19 @@ public final class ModelDiscoveryService {
 
         String baseUrl = effective.effectiveBaseUrl(type);
         String key = cacheKey(type, mode, baseUrl, sha256Short(credential));
-        if (!forceRefresh) {
-            DiscoveryResult cached = CACHE.get(key);
-            if (cached != null && cached.success() && !cached.models().isEmpty()) {
-                return cached;
-            }
+        DiscoveryResult cached = CACHE.get(key);
+        if (!forceRefresh && cached != null && cached.success() && !cached.models().isEmpty()) {
+            return cached;
         }
 
         DiscoveryResult fresh = discoverFromRestApi(type, effective, credential, useBearer, cancel);
         if (fresh.success() && !fresh.models().isEmpty()) {
             CACHE.put(key, fresh);
+            return fresh;
+        }
+        if (!cancel.getAsBoolean() && cached != null && cached.success() && !cached.models().isEmpty()
+                && !isPermanentAuthDiscoveryFailure(fresh.errorMessage())) {
+            return DiscoveryResult.ok(cached.models(), cached.source() + " (cached recovery)");
         }
         return fresh;
     }
@@ -356,7 +362,7 @@ public final class ModelDiscoveryService {
         String canonical = CliModelClient.canonicalCliName(exe);
 
         if ("agy".equals(canonical)) {
-            CliModelClient.CliCommandResult res = cliRunner.run(exe, List.of("models"), CLI_TIMEOUT_SECONDS, isCancelled);
+            CliModelClient.CliCommandResult res = runCliWithSelfHealing(exe, List.of("models"), CLI_TIMEOUT_SECONDS, isCancelled);
             if (res.launchError() == null && res.exitCode() == 0) {
                 List<DiscoveredModel> models = parseAgyCliModelsText(res.stdout(), type);
                 if (!models.isEmpty()) {
@@ -375,7 +381,7 @@ public final class ModelDiscoveryService {
         }
 
         if ("codex".equals(canonical)) {
-            CliModelClient.CliCommandResult res = cliRunner.run(exe, List.of("debug", "models"), CLI_TIMEOUT_SECONDS, isCancelled);
+            CliModelClient.CliCommandResult res = runCliWithSelfHealing(exe, List.of("debug", "models"), CLI_TIMEOUT_SECONDS, isCancelled);
             if (res.launchError() == null && res.exitCode() == 0) {
                 List<DiscoveredModel> models = parseCodexDebugModelsJson(res.stdout());
                 if (!models.isEmpty()) {
@@ -407,7 +413,7 @@ public final class ModelDiscoveryService {
                 }
             }
             // Claude CLI does not expose a shell model-listing subcommand; verify auth status and use CLI default
-            CliModelClient.CliCommandResult statusRes = cliRunner.run(exe, List.of("auth", "status", "--json"), 8, isCancelled);
+            CliModelClient.CliCommandResult statusRes = runCliWithSelfHealing(exe, List.of("auth", "status", "--json"), 8, isCancelled);
             if (statusRes.launchError() != null) {
                 return DiscoveryResult.error(statusRes.launchError());
             }
@@ -429,6 +435,55 @@ public final class ModelDiscoveryService {
                 List.of(DiscoveredModel.auto("Auto (" + exe + " default)")),
                 exe + " CLI"
         );
+    }
+
+    private CliModelClient.CliCommandResult runCliWithSelfHealing(
+            String executable,
+            List<String> args,
+            int timeoutSeconds,
+            BooleanSupplier isCancelled
+    ) {
+        BooleanSupplier cancel = isCancelled == null ? () -> false : isCancelled;
+        CliModelClient.CliCommandResult first = cliRunner.run(executable, args, timeoutSeconds, cancel);
+        if ((first.launchError() == null && first.exitCode() == 0 && !first.stdout().isBlank())
+                || first.cancelled()
+                || cancel.getAsBoolean()) {
+            return first;
+        }
+        String combined = (first.stderr() + "\n" + first.stdout() + "\n"
+                + (first.launchError() == null ? "" : first.launchError())).toLowerCase(Locale.ROOT);
+        if (combined.contains("not installed")
+                || combined.contains("not logged in")
+                || combined.contains("\"loggedin\":false")
+                || combined.contains("\"loggedin\": false")
+                || isPermanentAuthDiscoveryFailure(combined)) {
+            return first;
+        }
+
+        CliModelClient.invalidatePathCache();
+        try {
+            Thread.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return first;
+        }
+        if (cancel.getAsBoolean()) {
+            return first;
+        }
+        return cliRunner.run(executable, args, timeoutSeconds + 5, cancel);
+    }
+
+    private static boolean isPermanentAuthDiscoveryFailure(String message) {
+        if (message == null || message.isBlank()) {
+            return false;
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        return lower.contains("http 401")
+                || lower.contains("http 403")
+                || lower.contains("not signed in")
+                || lower.contains("sign in")
+                || lower.contains("invalid api key")
+                || lower.contains("authentication_error");
     }
 
     // ---- Endpoint URL builders ----

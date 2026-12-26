@@ -1276,14 +1276,40 @@ public final class DesktopDialogs {
         JButton mountBtn = theme.stylePrimaryButton(new JButton("Mount Remote Folder"));
 
         final boolean[] stateChanged = {false};
+        final boolean[] isBusy = {false};
+        final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.atomic.AtomicBoolean> activeOpCancelRef =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
 
         java.util.function.Consumer<Boolean> setBusy = busy -> {
+            isBusy[0] = busy;
             testBtn.setEnabled(!busy);
             mountBtn.setEnabled(!busy);
             browseRemoteBtn.setEnabled(!busy);
             saveProfileBtn.setEnabled(!busy);
             unmountBtn.setEnabled(!busy && sshMountService.getActiveMount() != null);
+            cancelBtn.setText(busy ? "Stop" : "Cancel");
+            if (!busy) {
+                activeOpCancelRef.set(null);
+            }
         };
+
+        dialog.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                java.util.concurrent.atomic.AtomicBoolean c = activeOpCancelRef.get();
+                if (c != null) {
+                    c.set(true);
+                }
+            }
+
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                java.util.concurrent.atomic.AtomicBoolean c = activeOpCancelRef.get();
+                if (c != null) {
+                    c.set(true);
+                }
+            }
+        });
 
         chooseKeyBtn.addActionListener(e -> {
             JFileChooser chooser = new JFileChooser();
@@ -1345,13 +1371,15 @@ public final class DesktopDialogs {
         testBtn.addActionListener(e -> {
             SshMountService.SshMountProfile draft = buildDraftProfile.get();
             String secret = new String(secretField.getPassword());
+            java.util.concurrent.atomic.AtomicBoolean opCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+            activeOpCancelRef.set(opCancel);
             setBusy.accept(true);
             statusLbl.setForeground(theme.textSecondary);
             statusLbl.setText("Testing SSH connection to " + draft.userAtHost() + "...");
             Thread worker = new Thread(() -> {
-                SshMountService.SshTestResult res = sshMountService.testConnection(draft, secret);
+                SshMountService.SshTestResult res = sshMountService.testConnection(draft, secret, opCancel::get);
                 SwingUtilities.invokeLater(() -> {
-                    statusLbl.setForeground(res.success() ? theme.statusOk : theme.statusErr);
+                    statusLbl.setForeground(res.success() ? theme.statusOk : (opCancel.get() ? theme.textMuted : theme.statusErr));
                     statusLbl.setText(res.message());
                     setBusy.accept(false);
                 });
@@ -1368,7 +1396,16 @@ public final class DesktopDialogs {
             dialog.dispose();
         });
 
-        cancelBtn.addActionListener(e -> dialog.dispose());
+        cancelBtn.addActionListener(e -> {
+            java.util.concurrent.atomic.AtomicBoolean runningCancel = activeOpCancelRef.get();
+            if (isBusy[0] && runningCancel != null) {
+                runningCancel.set(true);
+                statusLbl.setForeground(theme.textMuted);
+                statusLbl.setText("Stopping SSH operation...");
+                return;
+            }
+            dialog.dispose();
+        });
 
         mountBtn.addActionListener(e -> {
             SshMountService.SshMountProfile draft = buildDraftProfile.get();
@@ -1380,6 +1417,8 @@ public final class DesktopDialogs {
             }
             String secret = new String(secretField.getPassword());
             boolean remember = rememberProfileCheck.isSelected();
+            java.util.concurrent.atomic.AtomicBoolean opCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+            activeOpCancelRef.set(opCancel);
             setBusy.accept(true);
             statusLbl.setForeground(theme.textSecondary);
             statusLbl.setText("Connecting to " + draft.userAtHost() + "...");
@@ -1389,9 +1428,12 @@ public final class DesktopDialogs {
                         draft,
                         secret,
                         note -> SwingUtilities.invokeLater(() -> {
-                            statusLbl.setForeground(theme.textSecondary);
-                            statusLbl.setText(note);
-                        })
+                            if (!opCancel.get()) {
+                                statusLbl.setForeground(theme.textSecondary);
+                                statusLbl.setText(note);
+                            }
+                        }),
+                        opCancel::get
                 );
                 SwingUtilities.invokeLater(() -> {
                     if (outcome.success()) {
@@ -1399,9 +1441,10 @@ public final class DesktopDialogs {
                             configStore.upsertSshProfile(draft);
                         }
                         stateChanged[0] = true;
+                        setBusy.accept(false);
                         dialog.dispose();
                     } else {
-                        statusLbl.setForeground(theme.statusErr);
+                        statusLbl.setForeground(opCancel.get() ? theme.textMuted : theme.statusErr);
                         statusLbl.setText(outcome.message());
                         setBusy.accept(false);
                     }
@@ -1494,12 +1537,33 @@ public final class DesktopDialogs {
         final String[] currentResolved = {""};
         final String[] parentResolved = {""};
         final String[] chosenPath = {null};
+        final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.atomic.AtomicBoolean> browseCancelRef =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+
+        browser.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                java.util.concurrent.atomic.AtomicBoolean c = browseCancelRef.get();
+                if (c != null) c.set(true);
+            }
+
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                java.util.concurrent.atomic.AtomicBoolean c = browseCancelRef.get();
+                if (c != null) c.set(true);
+            }
+        });
 
         JButton cancelBtn = theme.styleSecondaryButton(new JButton("Cancel"));
         JButton selectBtn = theme.stylePrimaryButton(new JButton("Select This Folder"));
         selectBtn.setEnabled(false);
 
         java.util.function.Consumer<String> navigateTo = targetDir -> {
+            java.util.concurrent.atomic.AtomicBoolean prev = browseCancelRef.get();
+            if (prev != null) prev.set(true);
+            java.util.concurrent.atomic.AtomicBoolean opCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+            browseCancelRef.set(opCancel);
+
             upBtn.setEnabled(false);
             goBtn.setEnabled(false);
             selectBtn.setEnabled(false);
@@ -1507,8 +1571,11 @@ public final class DesktopDialogs {
             infoLbl.setText("Listing " + targetDir + " on " + baseProfile.userAtHost() + "...");
             Thread t = new Thread(() -> {
                 SshMountService.RemoteBrowseResult res =
-                        sshMountService.browseRemoteDirectories(baseProfile, sessionSecret, targetDir);
+                        sshMountService.browseRemoteDirectories(baseProfile, sessionSecret, targetDir, opCancel::get);
                 SwingUtilities.invokeLater(() -> {
+                    if (opCancel.get()) {
+                        return;
+                    }
                     goBtn.setEnabled(true);
                     if (res.error() != null && !res.error().isBlank()) {
                         infoLbl.setForeground(theme.statusErr);
@@ -1554,8 +1621,14 @@ public final class DesktopDialogs {
             }
         });
 
-        cancelBtn.addActionListener(e -> browser.dispose());
+        cancelBtn.addActionListener(e -> {
+            java.util.concurrent.atomic.AtomicBoolean c = browseCancelRef.get();
+            if (c != null) c.set(true);
+            browser.dispose();
+        });
         selectBtn.addActionListener(e -> {
+            java.util.concurrent.atomic.AtomicBoolean c = browseCancelRef.get();
+            if (c != null) c.set(true);
             StudioWorkspaceService.DirectoryEntry sel = dirList.getSelectedValue();
             if (sel != null && !sel.path().isBlank()) {
                 chosenPath[0] = sel.path();
