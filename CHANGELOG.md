@@ -4,7 +4,15 @@ All notable changes to **Tri-Model AI Orchestrator** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-31
+
+### Changed & Added — 100% Pure-Rust Native Desktop Rewrite (`Tri-Model AI Studio`)
+- **Pure-Rust Native Desktop Application (`Cargo.toml`, `rust/`):**
+  - Rewrote the standalone `Tri-Model AI Studio` desktop GUI, multi-model orchestration engine, self-healing supervisor, REST/CLI/OAuth 2.0 PKCE clients, SSH remote directory mounter, and Git worktree manager in **100% Pure Rust** (`eframe`/`egui` GPU/CPU native window — zero Java/JVM runtime and zero WebView/browser UI).
+  - Maintained seamless JSON & Keychain compatibility with `~/.tri-model-orchestrator/studio-config.json`, `chat-sessions.json`, macOS Keychain (`TriModelAIStudio`), `mounts/`, and `worktrees/`.
+  - Updated `./scripts/build-app.sh`, `./scripts/run-app.sh`, and `./scripts/package-desktop-app.sh` to build, launch, and bundle pure-Rust native binaries (macOS `.app`/`.dmg` Mach-O bundle and Linux ELF desktop bundle) via `cargo build --release` without requiring Java or `jpackage`.
+
+## [1.6.4] - 2026-12-30
 
 ### Added & Fixed
 - **Persistent Disk Chat & Run History (`SessionHistoryStore`, `TriModelDesktopFrame`):**

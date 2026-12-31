@@ -1,7 +1,8 @@
-# Gradle & Build outputs (compiled release archives are published via GitHub Releases)
+# Gradle, Cargo & Build outputs (compiled release archives are published via GitHub Releases)
 .gradle/
 build/
 out/
+target/
 
 # IDE
 .idea/

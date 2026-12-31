@@ -1,0 +1,43 @@
+[package]
+name = "tri-model-studio"
+version = "2.0.0"
+edition = "2021"
+description = "Pure-Rust native desktop multi-model AI orchestrator (Claude, ChatGPT, Gemini) with SSH mounts, Git worktrees, and live self-healing supervision"
+license = "Apache-2.0"
+authors = ["Oto Abaiadze"]
+
+[lib]
+name = "tri_model_studio"
+path = "rust/lib.rs"
+
+[[bin]]
+name = "tri-model-studio"
+path = "rust/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+rfd = "0.15"
+arboard = "3.4"
+open = "5.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json", "gzip"] }
+tar = "0.4"
+flate2 = "1.0"
+similar = "2.6"
+regex = "1.11"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+tiny_http = "0.12"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+dirs = "5.0"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

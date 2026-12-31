@@ -27,16 +27,19 @@ jobs:
         with:
           gradle-version: '9.0.0'
 
-      - name: Install Xvfb for headless Swing GUI tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
+      - name: Install Xvfb & Linux clipboard/display libs for GUI tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb libxkbcommon-x11-0 libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Package & smoke-test portable skills
         run: ./scripts/package-agensi-skills.sh
 
-      - name: Build standalone desktop application JAR
-        run: ./scripts/build-app.sh
+      - name: Run Pure-Rust desktop test suite
+        run: cargo test --locked
 
-      - name: Run automated plugin & desktop test suite
+      - name: Build Pure-Rust standalone native desktop binary
+        run: ./scripts/build-app.sh && ./build/distributions/tri-model-studio --headless-check
+
+      - name: Run automated JetBrains plugin test suite
         run: xvfb-run -a gradle runPluginTestSuite --no-daemon
 
       - name: Build plugin archive

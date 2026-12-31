@@ -10,24 +10,21 @@ Orchestrate **Claude**, **ChatGPT**, and **Gemini** together — either as a **d
 
 ---
 
-## Standalone Native Desktop Application (`Tri-Model AI Studio`)
+## Standalone Pure-Rust Native Desktop Application (`Tri-Model AI Studio` v2.0)
 
-Run **Tri-Model AI Studio** as its own dedicated desktop GUI application — **no PyCharm and no web browser needed**. It shares 100% of the core orchestration engine and supports installed local CLIs (`claude`, `codex`, `agy`), direct API keys, native OS folder/file dialogs, live stage timelines, color-coded unified diffs, and atomic file apply/undo:
+Run **Tri-Model AI Studio** as a **100% Pure-Rust native desktop GUI application** (`eframe` / `egui`) — **zero Java/JVM, no PyCharm, and no web browser or WebView required**. It compiles to a single lightweight native binary (`tri-model-studio`) while preserving full backward compatibility with `~/.tri-model-orchestrator/` settings, macOS Keychain credentials, SSH bookmarks, and chat history:
 
 ```bash
-# Launch the native desktop application window directly
+# Build & launch the Pure-Rust native desktop application window directly (zero Java)
 ./scripts/run-app.sh
 
-# Or build a self-contained native OS desktop app bundle (macOS .app / .dmg, Windows .exe, Linux desktop app)
-./scripts/package-desktop-app.sh
-# On macOS, pass 'dmg' to also build a drag-and-drop installer:
-./scripts/package-desktop-app.sh dmg
-```
+# Or run directly via Cargo
+cargo run --release
 
-You can also double-click or run the standalone desktop JAR directly on any machine with Java 21+:
-```bash
-./scripts/build-app.sh
-java -jar build/distributions/tri-model-studio-1.6.3.jar
+# Package a self-contained native OS desktop app bundle (macOS .app / .dmg, Linux desktop bundle)
+./scripts/package-desktop-app.sh
+# On macOS, pass 'dmg' to also build a drag-and-drop disk image:
+./scripts/package-desktop-app.sh dmg
 ```
 
 ### Mounting Remote Directories via SSH
