@@ -108,6 +108,7 @@ public final class TriModelPluginTestSuite {
         runTest("Security & Audit Hardening (#1-#12: CLI isolation, review integrity, truncation, web/HTTP/path guards, test stage & cache cost)", TriModelPluginTestSuite::testSecurityAndAuditHardeningSuite);
         runTest("Memory & Streaming Performance (ANSI fast-path, NDJSON tool_result filtering, CLI cache tokens, compact history & lazy Swing DOM)", TriModelPluginTestSuite::testMemoryAndStreamingPerformanceOptimizations);
         runTest("Universal Method Self-Healing & SSH Sync Resilience (tar.gz, multi-strategy SSH sync, mux bypass, cancel, HTTP/OAuth retry, discovery & worktree prune)", TriModelPluginTestSuite::testUniversalMethodSelfHealingAndSshSyncResilience);
+        runTest("Antigravity (agy) Headless Sandbox Permissions, ACTIVE/DONE Tool Stream Deduplication & Dark Disabled Combo Contrast", TriModelPluginTestSuite::testAgyHeadlessSandboxPermissionsAndToolStreamDeduplication);
 
         System.out.println();
         System.out.printf("Results: %d passed, %d failed%n", passed, failed);
@@ -4042,6 +4043,97 @@ public final class TriModelPluginTestSuite {
                 });
             }
         }
+    }
+
+    private static void testAgyHeadlessSandboxPermissionsAndToolStreamDeduplication() {
+        // 1. Read-only agy runs enforce --mode plan, --sandbox, and ephemeral --settings with proceed-in-sandbox,
+        //    always-proceed artifactReviewPolicy, and hard write_file(*) deny rule
+        List<String> roArgs = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.GEMINI,
+                "agy",
+                List.of("--output-format", "stream-json", "-p", "{prompt}"),
+                "gemini-4-carbon-high",
+                List.of("/opt/repo/waypost"),
+                false
+        );
+        assertTrue(roArgs.contains("--sandbox"), "Read-only agy passes --sandbox: " + roArgs);
+        int roSettingsIdx = roArgs.indexOf("--settings");
+        assertTrue(roSettingsIdx >= 0 && roSettingsIdx + 1 < roArgs.size(),
+                "Read-only agy passes --settings ephemeral JSON: " + roArgs);
+        String roSettingsJson = roArgs.get(roSettingsIdx + 1);
+        assertTrue(roSettingsJson.contains("\"toolPermission\":\"proceed-in-sandbox\"")
+                        && roSettingsJson.contains("\"enableTerminalSandbox\":true")
+                        && roSettingsJson.contains("\"artifactReviewPolicy\":\"always-proceed\"")
+                        && roSettingsJson.contains("\"write_file(*)\""),
+                "Read-only agy settings enable sandbox command execution + always-proceed + hard write_file(*) deny: "
+                        + roSettingsJson);
+
+        // Worktree direct-edit agy runs enable --mode auto + always-proceed without blocking workspace writes
+        List<String> wtArgs = CliModelClient.normalizeArgsForExecution(
+                ModelProviderType.GEMINI,
+                "agy",
+                List.of(),
+                "gemini-4-carbon-high",
+                List.of("/opt/repo/waypost-wt"),
+                true
+        );
+        assertTrue(!wtArgs.contains("--sandbox"), "Worktree write-enabled agy omits read-only --sandbox: " + wtArgs);
+        int wtSettingsIdx = wtArgs.indexOf("--settings");
+        assertTrue(wtSettingsIdx >= 0 && wtArgs.get(wtSettingsIdx + 1).contains("\"artifactReviewPolicy\":\"always-proceed\"")
+                        && !wtArgs.get(wtSettingsIdx + 1).contains("\"write_file(*)\""),
+                "Worktree agy settings allow direct worktree file edits with always-proceed: " + wtArgs);
+
+        // 2. Antigravity stream-json ACTIVE + DONE tool step deduplication & tool_info.parameters path/command extraction
+        java.util.Set<Integer> emittedSteps = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        List<ModelProgressEvent> events = new ArrayList<>();
+        String agyStream = String.join("\n",
+                "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\"}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{\"name\":\"read_file\",\"parameters\":{\"AbsolutePath\":\"/opt/repo/waypost/waypost/agent/reconciler.py\"}}}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{\"name\":\"run_command\",\"parameters\":{\"CommandLine\":\"git status -s\"}}}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{\"name\":\"run_command\",\"parameters\":{\"CommandLine\":\"git status -s\"},\"output\":\"M waypost/agent/reconciler.py\"}}}",
+                "{\"event\":\"step_update\",\"step_update\":{\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"grep_search\",\"tool_info\":{\"name\":\"grep_search\",\"parameters\":{\"Query\":\"desired_state\",\"SearchPath\":\"/opt/repo/waypost/waypost\"}}}}"
+        );
+        StringBuilder streamTranscript = new StringBuilder();
+        for (String line : agyStream.split("\\R")) {
+            CliModelClient.observeCliStreamLine("agy", line, false, "/opt/repo/waypost", 2048L, null, emittedSteps, ev -> {
+                events.add(ev);
+                if (!ev.streamDelta().isEmpty()) {
+                    streamTranscript.append(ev.streamDelta());
+                }
+            });
+        }
+        String transcript = streamTranscript.toString();
+        String[] transcriptLines = transcript.trim().split("\\R");
+        assertEquals(3, transcriptLines.length,
+                "ACTIVE + DONE pairs emit exactly 1 deduplicated transcript line per tool step: " + transcript);
+        assertEquals("-> Reading waypost/agent/reconciler.py", transcriptLines[0].trim(),
+                "Extracted relativized AbsolutePath from tool_info.parameters");
+        assertEquals("-> Running: git status -s", transcriptLines[1].trim(),
+                "Extracted CommandLine from tool_info.parameters");
+        assertEquals("-> Searching (grep_search: desired_state in waypost)", transcriptLines[2].trim(),
+                "Extracted Query + SearchPath from tool_info.parameters");
+
+        // 3. SelfHealingSupervisor injects explicit anti-shell-command directive when headless command permission failed
+        ModelRequest baseReq = new ModelRequest("System", "Audit waypost desired state drift", List.of(), 8192, 120, "", List.of());
+        ModelRequest healedReq = SelfHealingSupervisor.buildCompactSelfHealedRequest(
+                baseReq,
+                SelfHealingSupervisor.FailureClass.TRANSIENT_OR_EMPTY,
+                "",
+                "CLI 'agy' produced no output. agy: no output produced — a tool required the \"command\" permission that headless mode cannot prompt for"
+        );
+        assertTrue(healedReq.userPrompt().contains("Headless Permission Recovery")
+                        && healedReq.userPrompt().contains("Do NOT invoke `run_command`"),
+                "Self-healed request explicitly forbids run_command after headless command permission error: "
+                        + healedReq.userPrompt());
+
+        // 4. DesktopTheme.DARK styles disabled JComboBox background dark (never bright white #EEEEEE)
+        io.github.obelisk121.trimodel.app.desktop.DesktopTheme.DARK.applyToUIManager();
+        java.awt.Color disabledComboBg = javax.swing.UIManager.getColor("ComboBox.disabledBackground");
+        java.awt.Color disabledComboFg = javax.swing.UIManager.getColor("ComboBox.disabledForeground");
+        assertTrue(disabledComboBg != null && disabledComboBg.getRed() < 80 && disabledComboBg.getBlue() < 90,
+                "Dark theme ComboBox.disabledBackground is dark, not white: " + disabledComboBg);
+        assertTrue(disabledComboFg != null && disabledComboFg.getRed() > 140,
+                "Dark theme ComboBox.disabledForeground has high-contrast light text: " + disabledComboFg);
     }
 
     private static void runGitForTest(Path dir, String... args) throws Exception {

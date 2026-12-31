@@ -190,9 +190,14 @@ public final class DesktopTheme {
         UIManager.put("TabbedPane.highlight", borderCol);
         UIManager.put("ComboBox.background", new ColorUIResource(bgInput));
         UIManager.put("ComboBox.foreground", fg);
+        UIManager.put("ComboBox.disabledBackground", bgAlt);
+        UIManager.put("ComboBox.disabledForeground", new ColorUIResource(textSecondary));
         UIManager.put("ComboBox.selectionBackground", selBg);
         UIManager.put("ComboBox.selectionForeground", selFg);
         UIManager.put("ComboBox.buttonBackground", bgAlt);
+        UIManager.put("ComboBox.buttonShadow", borderCol);
+        UIManager.put("ComboBox.buttonDarkShadow", borderCol);
+        UIManager.put("ComboBox.buttonHighlight", bgAlt);
         UIManager.put("TextField.background", new ColorUIResource(bgInput));
         UIManager.put("TextField.foreground", fg);
         UIManager.put("TextField.caretForeground", fg);

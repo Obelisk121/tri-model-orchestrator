@@ -64,6 +64,13 @@ public final class CliModelClient implements ModelClient {
             "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true,"
                     + "\"deny\":[\"Read(./.env)\",\"Read(./.env.*)\",\"Read(**/.env)\",\"Read(**/.env.*)\","
                     + "\"Read(**/*.pem)\",\"Read(**/*.key)\",\"Read(**/*id_rsa*)\",\"Read(**/*id_ed25519*)\"]}}";
+    public static final String AGY_READONLY_SETTINGS_JSON =
+            "{\"toolPermission\":\"proceed-in-sandbox\",\"enableTerminalSandbox\":true,"
+                    + "\"artifactReviewPolicy\":\"always-proceed\",\"allowNonWorkspaceAccess\":false,"
+                    + "\"permissions\":{\"deny\":[\"write_file(*)\",\"read_file(.env)\"]}}";
+    public static final String AGY_WORKTREE_WRITE_SETTINGS_JSON =
+            "{\"toolPermission\":\"proceed-in-sandbox\",\"enableTerminalSandbox\":true,"
+                    + "\"artifactReviewPolicy\":\"always-proceed\"}";
     public static final int MIN_WORKSPACE_CLI_TIMEOUT_SECONDS = 360;
     public static final int MAX_SAFE_AGY_CLI_ARG_CHARS = 24_000;
     public static final int DEFAULT_STARTUP_ACK_TIMEOUT_SECONDS = 55;
@@ -275,6 +282,7 @@ public final class CliModelClient implements ModelClient {
 
         boolean filterClaudeNdjsonNoise = "claude".equals(canonicalExe)
                 && "stream-json".equalsIgnoreCase(getFlagValue(parsedArgs, "--output-format"));
+        Set<Integer> emittedAgyToolSteps = ConcurrentHashMap.newKeySet();
 
         Thread outThread = startReaderThread(
                 process.getInputStream(),
@@ -285,7 +293,7 @@ public final class CliModelClient implements ModelClient {
                 progressListener == null ? null
                         : line -> observeCliStreamLine(
                         canonicalExe, line, false, workDirPath, totalCharsReceived.get(),
-                        sawPartialStreamEvents, progressListener),
+                        sawPartialStreamEvents, emittedAgyToolSteps, progressListener),
                 progressListener,
                 filterClaudeNdjsonNoise
         );
@@ -298,7 +306,7 @@ public final class CliModelClient implements ModelClient {
                 progressListener == null ? null
                         : line -> observeCliStreamLine(
                         canonicalExe, line, true, workDirPath, totalCharsReceived.get(),
-                        sawPartialStreamEvents, progressListener),
+                        sawPartialStreamEvents, emittedAgyToolSteps, progressListener),
                 null,
                 false
         );
@@ -1235,6 +1243,9 @@ public final class CliModelClient implements ModelClient {
             // Default all agy runs to --output-format stream-json so every thought/tool/response step streams NDJSON
             // heartbeats to stdout, reports token usage, and separates thinking summaries cleanly.
             String targetAgyMode = allowDirectWorkspaceEdits ? "auto" : "plan";
+            String targetAgySettings = allowDirectWorkspaceEdits
+                    ? AGY_WORKTREE_WRITE_SETTINGS_JSON
+                    : AGY_READONLY_SETTINGS_JSON;
             boolean hasPromptPlaceholder = out.stream().anyMatch(t -> t.contains("{prompt}"));
             boolean hasStreamJsonInput = "stream-json".equalsIgnoreCase(getFlagValue(out, "--input-format"));
             if (out.isEmpty() || (!hasPromptPlaceholder && !hasStreamJsonInput)) {
@@ -1244,6 +1255,11 @@ public final class CliModelClient implements ModelClient {
                 agyArgs.add("--disable-slash-commands");
                 agyArgs.add("--mode");
                 agyArgs.add(targetAgyMode);
+                if (!allowDirectWorkspaceEdits) {
+                    agyArgs.add("--sandbox");
+                }
+                agyArgs.add("--settings");
+                agyArgs.add(targetAgySettings);
                 if (concreteModel) {
                     agyArgs.add("--model");
                     agyArgs.add(selectedModelId.trim());
@@ -1292,6 +1308,16 @@ public final class CliModelClient implements ModelClient {
                 int modeInsertPos = findAgyFlagInsertIndex(out);
                 out.add(modeInsertPos++, "--mode");
                 out.add(modeInsertPos, targetAgyMode);
+            }
+            if (!allowDirectWorkspaceEdits && !out.contains("--sandbox")
+                    && !containsFlag(out, "--dangerously-skip-permissions")) {
+                int sbInsertPos = findAgyFlagInsertIndex(out);
+                out.add(sbInsertPos, "--sandbox");
+            }
+            if (!containsFlag(out, "--settings", "--dangerously-skip-permissions")) {
+                int settingsInsertPos = findAgyFlagInsertIndex(out);
+                out.add(settingsInsertPos++, "--settings");
+                out.add(settingsInsertPos, targetAgySettings);
             }
             if (!cleanDirs.isEmpty()) {
                 Set<String> existingAddDirs = getFlagValues(out, "--add-dir");
@@ -2162,6 +2188,12 @@ public final class CliModelClient implements ModelClient {
             if (!help.contains("--mode")) {
                 removeFlagWithValue(args, "--mode");
             }
+            if (!help.contains("--sandbox")) {
+                args.removeIf("--sandbox"::equals);
+            }
+            if (!help.contains("--settings")) {
+                removeFlagWithValue(args, "--settings");
+            }
         }
     }
 
@@ -2203,7 +2235,7 @@ public final class CliModelClient implements ModelClient {
             long totalChars,
             Consumer<ModelProgressEvent> listener
     ) {
-        observeCliStreamLine(canonicalCli, rawLine, isStderr, workDirPath, totalChars, null, listener);
+        observeCliStreamLine(canonicalCli, rawLine, isStderr, workDirPath, totalChars, null, null, listener);
     }
 
     public static void observeCliStreamLine(
@@ -2213,6 +2245,19 @@ public final class CliModelClient implements ModelClient {
             String workDirPath,
             long totalChars,
             AtomicBoolean sawPartialStreamEvents,
+            Consumer<ModelProgressEvent> listener
+    ) {
+        observeCliStreamLine(canonicalCli, rawLine, isStderr, workDirPath, totalChars, sawPartialStreamEvents, null, listener);
+    }
+
+    public static void observeCliStreamLine(
+            String canonicalCli,
+            String rawLine,
+            boolean isStderr,
+            String workDirPath,
+            long totalChars,
+            AtomicBoolean sawPartialStreamEvents,
+            Set<Integer> emittedAgyToolSteps,
             Consumer<ModelProgressEvent> listener
     ) {
         if (listener == null || rawLine == null) {
@@ -2244,7 +2289,7 @@ public final class CliModelClient implements ModelClient {
                         return;
                     }
                     if ("agy".equals(canonicalCli) && obj.has("event")) {
-                        observeAgyJsonEvent(obj, workDirPath, totalChars, listener);
+                        observeAgyJsonEvent(obj, workDirPath, totalChars, emittedAgyToolSteps, listener);
                         return;
                     }
                 }
@@ -2440,6 +2485,7 @@ public final class CliModelClient implements ModelClient {
             JsonObject obj,
             String workDirPath,
             long totalChars,
+            Set<Integer> emittedAgyToolSteps,
             Consumer<ModelProgressEvent> listener
     ) {
         String event = getJsonString(obj, "event").trim().toLowerCase(Locale.ROOT);
@@ -2457,6 +2503,11 @@ public final class CliModelClient implements ModelClient {
         if ("step_update".equals(event) && obj.has("step_update") && obj.get("step_update").isJsonObject()) {
             JsonObject su = obj.getAsJsonObject("step_update");
             String stepType = getJsonString(su, "step_type").trim().toLowerCase(Locale.ROOT);
+            if ("user_input".equals(stepType) || "checkpoint".equals(stepType)) {
+                return;
+            }
+            String state = getJsonString(su, "state").trim().toUpperCase(Locale.ROOT);
+            int stepIdx = (int) getJsonLong(su, "step_index", -1L);
             String delta = firstNonBlank(getJsonString(su, "text_delta"), getJsonString(su, "text"), getJsonString(su, "thought"));
             if ("thought".equals(stepType) || "thinking".equals(stepType) || "reasoning".equals(stepType)) {
                 emitProgressSafe(listener, ModelProgressEvent.of(
@@ -2466,18 +2517,93 @@ public final class CliModelClient implements ModelClient {
                         totalChars
                 ));
             } else if ("tool".equals(stepType) || "tool_call".equals(stepType)) {
-                String toolName = firstNonBlank(getJsonString(su, "tool_name"), getJsonString(su, "title"), "workspace tool");
-                String rawPath = firstNonBlank(getJsonString(su, "file_path"), getJsonString(su, "path"));
+                JsonObject toolInfo = (su.has("tool_info") && su.get("tool_info").isJsonObject())
+                        ? su.getAsJsonObject("tool_info") : null;
+                JsonObject params = (toolInfo != null && toolInfo.has("parameters") && toolInfo.get("parameters").isJsonObject())
+                        ? toolInfo.getAsJsonObject("parameters")
+                        : ((su.has("parameters") && su.get("parameters").isJsonObject()) ? su.getAsJsonObject("parameters") : null);
+
+                String toolName = firstNonBlank(
+                        getJsonString(su, "tool_name"),
+                        toolInfo == null ? "" : getJsonString(toolInfo, "name"),
+                        getJsonString(su, "title"),
+                        "workspace tool"
+                );
+                String rawPath = firstNonBlank(
+                        getJsonString(su, "file_path"),
+                        getJsonString(su, "path"),
+                        toolInfo == null ? "" : getJsonString(toolInfo, "file_path"),
+                        toolInfo == null ? "" : getJsonString(toolInfo, "path"),
+                        params == null ? "" : firstNonBlank(
+                                getJsonString(params, "AbsolutePath"),
+                                getJsonString(params, "file_path"),
+                                getJsonString(params, "path"),
+                                getJsonString(params, "TargetFile"),
+                                getJsonString(params, "FilePath"),
+                                getJsonString(params, "DirectoryPath"),
+                                getJsonString(params, "SearchPath")
+                        )
+                );
                 String rel = relativizeProgressPath(rawPath, workDirPath);
+                String cmdLine = params == null ? "" : firstNonBlank(
+                        getJsonString(params, "CommandLine"),
+                        getJsonString(params, "command"),
+                        getJsonString(params, "cmd")
+                );
+                String queryPat = params == null ? "" : firstNonBlank(
+                        getJsonString(params, "Query"),
+                        getJsonString(params, "query"),
+                        getJsonString(params, "Pattern"),
+                        getJsonString(params, "pattern")
+                );
+
                 String lower = toolName.toLowerCase(Locale.ROOT);
-                ModelProgressEvent.Kind kind = (lower.contains("edit") || lower.contains("write"))
-                        ? ModelProgressEvent.Kind.EDITING_FILE
-                        : (lower.contains("read") || lower.contains("view"))
-                        ? ModelProgressEvent.Kind.READING_FILE
-                        : ModelProgressEvent.Kind.SEARCHING;
-                String msg = toolName + (rel.isEmpty() ? "" : " " + rel);
-                emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
-                        kind, truncateProgress(msg, 110), rel, "-> " + msg + "\n", totalChars));
+                ModelProgressEvent.Kind kind;
+                String msg;
+                if (lower.contains("edit") || lower.contains("write") || lower.contains("replace")) {
+                    kind = ModelProgressEvent.Kind.EDITING_FILE;
+                    msg = rel.isEmpty() ? ("Editing file (" + toolName + ")") : ("Editing " + rel);
+                } else if (lower.contains("read") || lower.contains("view")) {
+                    kind = ModelProgressEvent.Kind.READING_FILE;
+                    msg = rel.isEmpty() ? ("Reading file (" + toolName + ")") : ("Reading " + rel);
+                } else if (lower.contains("command") || "bash".equals(lower)) {
+                    kind = ModelProgressEvent.Kind.SEARCHING;
+                    msg = cmdLine.isEmpty()
+                            ? toolName
+                            : ("Running: " + truncateProgress(cmdLine.replace('\n', ' ').replace('\r', ' '), 72));
+                } else if (!queryPat.isEmpty()) {
+                    kind = ModelProgressEvent.Kind.SEARCHING;
+                    msg = "Searching (" + toolName + ": " + truncateProgress(queryPat, 50)
+                            + (rel.isEmpty() ? "" : " in " + rel) + ")";
+                } else {
+                    kind = ModelProgressEvent.Kind.SEARCHING;
+                    msg = toolName + (rel.isEmpty() ? "" : " " + rel);
+                }
+
+                boolean hasDetail = !rel.isEmpty() || !cmdLine.isEmpty() || !queryPat.isEmpty();
+                String truncatedMsg = truncateProgress(msg, 110);
+                if ("ACTIVE".equals(state)) {
+                    if (hasDetail) {
+                        boolean shouldLog = emittedAgyToolSteps == null || stepIdx < 0 || emittedAgyToolSteps.add(stepIdx);
+                        if (shouldLog) {
+                            emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                    kind, truncatedMsg, rel, "-> " + msg + "\n", totalChars));
+                        } else {
+                            emitProgressSafe(listener, ModelProgressEvent.of(kind, truncatedMsg, rel, totalChars));
+                        }
+                    } else {
+                        // Update live header pill immediately on ACTIVE, waiting for DONE (which carries tool_info.parameters) to log transcript line
+                        emitProgressSafe(listener, ModelProgressEvent.of(kind, truncatedMsg, rel, totalChars));
+                    }
+                } else {
+                    boolean shouldLog = emittedAgyToolSteps == null || stepIdx < 0 || emittedAgyToolSteps.add(stepIdx);
+                    if (shouldLog) {
+                        emitProgressSafe(listener, ModelProgressEvent.withStreamDelta(
+                                kind, truncatedMsg, rel, "-> " + msg + "\n", totalChars));
+                    } else {
+                        emitProgressSafe(listener, ModelProgressEvent.of(kind, truncatedMsg, rel, totalChars));
+                    }
+                }
             } else if (!delta.isEmpty()) {
                 Matcher m = FILE_HEADER_PROGRESS_PATTERN.matcher(delta);
                 String foundFile = "";
@@ -2503,7 +2629,13 @@ public final class CliModelClient implements ModelClient {
         if (rawPath == null || rawPath.isBlank()) {
             return "";
         }
-        String p = rawPath.trim().replace('\\', '/');
+        String p = rawPath.trim();
+        if (p.startsWith("file://")) {
+            p = p.substring("file://".length());
+        } else if (p.startsWith("devbox://")) {
+            p = p.substring("devbox://".length());
+        }
+        p = p.replace('\\', '/');
         if (workDirPath != null && !workDirPath.isBlank()) {
             String wd = workDirPath.trim().replace('\\', '/');
             if (wd.endsWith("/")) {

@@ -468,7 +468,12 @@ public final class SelfHealingSupervisor {
                     sleepInterruptibly(sleepMs, isGlobalCancelled);
                 }
                 currentRequest = attachListener(
-                        buildCompactSelfHealedRequest(baseRequest, failureClass, handle.snapshot().streamPreview()),
+                        buildCompactSelfHealedRequest(
+                                baseRequest,
+                                failureClass,
+                                handle.snapshot().streamPreview(),
+                                lastResponse != null ? lastResponse.errorMessage() : ""
+                        ),
                         combinedProgress
                 );
             }
@@ -618,9 +623,25 @@ public final class SelfHealingSupervisor {
             FailureClass reason,
             String partialStreamSoFar
     ) {
+        return buildCompactSelfHealedRequest(original, reason, partialStreamSoFar, "");
+    }
+
+    public static ModelRequest buildCompactSelfHealedRequest(
+            ModelRequest original,
+            FailureClass reason,
+            String partialStreamSoFar,
+            String lastErrorMessage
+    ) {
+        String errLower = lastErrorMessage == null ? "" : lastErrorMessage.toLowerCase(Locale.ROOT);
+        boolean headlessCommandBlocked = errLower.contains("permission that headless mode")
+                || errLower.contains("\"command\" permission");
+
         StringBuilder healedPrompt = new StringBuilder();
         healedPrompt.append("[SELF-HEALING RECOVERY REQUEST]\n");
-        if (reason == FailureClass.TIMEOUT_OR_STALL || reason == FailureClass.MANUAL_HEAL) {
+        if (headlessCommandBlocked) {
+            healedPrompt.append("- Headless Permission Recovery: The previous attempt exited early because a tool requested interactive 'command' permission in headless mode.\n")
+                    .append("- Strict Tool Rule: Do NOT invoke `run_command`, `Bash`, or any terminal/shell execution tool on this retry — rely strictly on built-in read-only file/search tools (`read_file` / `view_file` / `grep_search` / `find_by_name`) and the inline workspace snapshot below, then emit your complete response directly.\n\n");
+        } else if (reason == FailureClass.TIMEOUT_OR_STALL || reason == FailureClass.MANUAL_HEAL) {
             healedPrompt.append("- Notice: The previous attempt timed out or stalled during workspace exploration.\n")
                     .append("- Strict Execution Budget: Do NOT perform broad repo crawls, recursive shell scans, or exhaustive file reads. ")
                     .append("Perform at most 2 targeted file reads if strictly needed, then emit your complete, high-precision response immediately.\n\n");

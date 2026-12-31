@@ -672,6 +672,11 @@ def invoke_provider(
             cmd.append("-")
             stdin_bytes = combined.encode("utf-8")
         else:
+            agy_readonly_settings = (
+                '{"toolPermission":"proceed-in-sandbox","enableTerminalSandbox":true,'
+                '"artifactReviewPolicy":"always-proceed","allowNonWorkspaceAccess":false,'
+                '"permissions":{"deny":["write_file(*)","read_file(.env)"]}}'
+            )
             cmd = [
                 handle.executable,
                 "--output-format",
@@ -679,6 +684,9 @@ def invoke_provider(
                 "--disable-slash-commands",
                 "--mode",
                 "plan",
+                "--sandbox",
+                "--settings",
+                agy_readonly_settings,
             ]
             if not handle.model.startswith("cli:"):
                 cmd.extend(["--model", handle.model])

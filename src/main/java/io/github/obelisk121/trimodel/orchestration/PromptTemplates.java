@@ -177,6 +177,7 @@ public final class PromptTemplates {
                     .append(". Apply surgical code edits directly to files inside this worktree using `Edit` / `Write` tools instead of pasting whole unchanged files into Markdown.\n");
         } else {
             sb.append("- **Inspection & Output Rule:** You are authorized to read, list, and search files inside the path(s) above. ")
+                    .append("Prefer built-in read-only file and search tools (`read_file` / `view_file` / `Read`, `grep_search` / `Grep`, `find_by_name` / `Glob`) rather than spawning shell commands (`run_command` / `Bash`). ")
                     .append("Do NOT write or edit files on disk directly; emit any proposed file edits using `### FILE: relative/path` ")
                     .append(!primary.isBlank() ? "relative to `" + primary + "`.\n" : "blocks.\n");
         }
