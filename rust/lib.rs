@@ -734,4 +734,26 @@ pub fn broken() {
         assert_eq!(coder_res.proposed_changes.len(), 1);
         assert_eq!(coder_res.proposed_changes[0].file_path, "src/lib.rs");
     }
+
+    #[test]
+    fn unicode_markdown_and_http_truncation_never_panic_on_multibyte_chars() {
+        let pal = crate::gui::theme::StudioPalette::for_theme(true);
+        let tricky_inputs = [
+            "– en-dash at start with [CRITICAL] and `code` and **bold**",
+            "— em-dash — … ellipsis • bullet ✓ check ⚠ warning [VERIFIED]",
+            "–[HIGH]–`utf8_ქართული`–**⚡🌿🌐**–VERDICT: APPROVE",
+            "ქართული ტექსტი [DISPUTED] და `კოდი` **მუქი**",
+            "unclosed `tick with – en-dash and [bracket",
+            "unclosed **stars with — em-dash and [bracket",
+        ];
+        for sample in tricky_inputs {
+            let tokens = crate::gui::markdown::tokenize_inline_spans(sample, &pal);
+            assert!(!tokens.is_empty());
+        }
+
+        let long_unicode_err = "–".repeat(500);
+        let detail = crate::http_transport::extract_error_detail(500, &long_unicode_err);
+        assert!(detail.starts_with("HTTP 500:"));
+        assert!(detail.ends_with("..."));
+    }
 }

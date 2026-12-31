@@ -319,10 +319,9 @@ impl GitWorktreeService {
         // Ask Git in the worktree for modified/added/deleted/untracked paths
         if let Ok(status_out) = Self::run_git(&wt_canon, &["status", "--porcelain", "-uall"], 12) {
             for line in status_out.lines() {
-                if line.len() < 4 {
+                let Some(raw_path) = line.get(3..).map(str::trim) else {
                     continue;
-                }
-                let raw_path = line[3..].trim();
+                };
                 let target_part = raw_path.rsplit(" -> ").next().unwrap_or(raw_path).trim_matches('"');
                 if let Ok(clean) = sanitize_relative_path(target_part) {
                     candidate_rels.insert(clean);

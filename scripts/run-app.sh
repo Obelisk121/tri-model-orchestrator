@@ -8,7 +8,6 @@ case "$(uname -s)" in
 esac
 
 DIST_BIN="$ROOT_DIR/build/distributions/tri-model-studio${EXE_EXT}"
-TARGET_BIN="$ROOT_DIR/target/release/tri-model-studio${EXE_EXT}"
 
 REBUILD=false
 PASSTHROUGH_ARGS=()
@@ -20,21 +19,18 @@ for arg in "$@"; do
   fi
 done
 
-APP_BIN=""
-if [[ "$REBUILD" == "false" ]]; then
-  if [[ -x "$TARGET_BIN" ]]; then
-    APP_BIN="$TARGET_BIN"
-  elif [[ -x "$DIST_BIN" ]]; then
-    APP_BIN="$DIST_BIN"
-  fi
+NEEDS_BUILD="$REBUILD"
+if [[ ! -x "$DIST_BIN" ]]; then
+  NEEDS_BUILD=true
+elif [[ -n "$(find "$ROOT_DIR/rust" "$ROOT_DIR/Cargo.toml" -newer "$DIST_BIN" -print -quit 2>/dev/null || true)" ]]; then
+  NEEDS_BUILD=true
 fi
 
-if [[ -z "$APP_BIN" ]]; then
+if [[ "$NEEDS_BUILD" == "true" ]]; then
   "$ROOT_DIR/scripts/build-app.sh"
-  APP_BIN="$DIST_BIN"
 fi
 
 # Ensure common CLI directories (Homebrew, Cargo, npm global, local bin) are on PATH
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
 
-exec "$APP_BIN" ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
+exec "$DIST_BIN" ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}

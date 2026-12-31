@@ -47,8 +47,14 @@ DIST_DIR="$ROOT_DIR/build/distributions"
 OUT_BIN="$DIST_DIR/${APP_NAME}${EXE_EXT}"
 
 mkdir -p "$DIST_DIR"
+# Always unlink before copying on macOS Apple Silicon so cp never overwrites an existing Mach-O vnode in-place (which triggers SIGKILL / Killed: 9)
+rm -f "$OUT_BIN"
 cp "$BUILT_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
+
+if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$OUT_BIN" >/dev/null 2>&1 || true
+fi
 
 BIN_SIZE="$(du -h "$OUT_BIN" | awk '{print $1}')"
 echo "==> SUCCESS! Pure-Rust native desktop binary ($BIN_SIZE, zero JVM required) ready at:"

@@ -24,8 +24,10 @@ UNAME_S="$(uname -s)"
 if [[ "$UNAME_S" == "Darwin" ]]; then
   echo "==> Assembling native macOS application bundle ($APP_DISPLAY_NAME.app — 100% Pure Rust Mach-O, zero Java)..."
   APP_BUNDLE="$OUT_DIR/$APP_DISPLAY_NAME.app"
+  rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
+  rm -f "$APP_BUNDLE/Contents/MacOS/$APP_BIN_NAME"
   cp "$NATIVE_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_BIN_NAME"
   chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_BIN_NAME"
 
@@ -72,6 +74,7 @@ if [[ "$UNAME_S" == "Darwin" ]]; then
 EOF
 
   if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/$APP_BIN_NAME" >/dev/null 2>&1 || true
     codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
   fi
 

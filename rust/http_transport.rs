@@ -301,8 +301,9 @@ pub fn extract_error_detail(status_code: u16, body: &str) -> String {
         }
     }
     let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() > 380 {
-        format!("{prefix}: {}...", &compact[..380])
+    if compact.chars().count() > 380 {
+        let head: String = compact.chars().take(380).collect();
+        format!("{prefix}: {head}...")
     } else {
         format!("{prefix}: {compact}")
     }

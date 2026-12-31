@@ -235,21 +235,67 @@ fn render_inline_paragraph(ui: &mut Ui, text: &str, pal: &StudioPalette) {
     });
 }
 
-fn render_inline_spans(ui: &mut Ui, text: &str, pal: &StudioPalette) {
-    // Tokenize inline badges, `code`, **bold**, and plain words so wrapping works smoothly
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineToken<'a> {
+    Badge(&'static str, Color32),
+    Code(&'a str),
+    Bold(&'a str),
+    Text(&'a str),
+}
+
+pub fn tokenize_inline_spans<'a>(text: &'a str, pal: &StudioPalette) -> Vec<InlineToken<'a>> {
+    let mut tokens = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        // Check semantic badges at start of `rest`
         if let Some((badge, color, after)) = match_semantic_badge(rest, pal) {
-            draw_pill_badge(ui, badge, color, tint_bg(color, pal.dark));
+            tokens.push(InlineToken::Badge(badge, color));
             rest = after;
             continue;
         }
 
-        // Inline backtick `code`
         if let Some(after_tick) = rest.strip_prefix('`') {
             if let Some(end_idx) = after_tick.find('`') {
-                let code_span = &after_tick[..end_idx];
+                tokens.push(InlineToken::Code(&after_tick[..end_idx]));
+                rest = &after_tick[end_idx + 1..];
+                continue;
+            }
+        }
+
+        if let Some(after_stars) = rest.strip_prefix("**") {
+            if let Some(end_idx) = after_stars.find("**") {
+                tokens.push(InlineToken::Bold(&after_stars[..end_idx]));
+                rest = &after_stars[end_idx + 2..];
+                continue;
+            }
+        }
+
+        // Advance past the full UTF-8 byte length of the first character (e.g. 3 bytes for '–')
+        let first_char_len = rest.chars().next().map(char::len_utf8).unwrap_or(rest.len());
+        let tail = &rest[first_char_len..];
+        let next_special = [
+            tail.find('`').map(|p| p + first_char_len),
+            tail.find("**").map(|p| p + first_char_len),
+            tail.find('[').map(|p| p + first_char_len),
+            tail.find("VERDICT:").map(|p| p + first_char_len),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+
+        tokens.push(InlineToken::Text(&rest[..next_special]));
+        rest = &rest[next_special..];
+    }
+    tokens
+}
+
+fn render_inline_spans(ui: &mut Ui, text: &str, pal: &StudioPalette) {
+    for tok in tokenize_inline_spans(text, pal) {
+        match tok {
+            InlineToken::Badge(badge, color) => {
+                draw_pill_badge(ui, badge, color, tint_bg(color, pal.dark));
+            }
+            InlineToken::Code(code_span) => {
                 egui::Frame::new()
                     .fill(pal.bg_code)
                     .corner_radius(CornerRadius::same(4))
@@ -262,39 +308,18 @@ fn render_inline_spans(ui: &mut Ui, text: &str, pal: &StudioPalette) {
                                 .color(pal.accent),
                         );
                     });
-                rest = &after_tick[end_idx + 1..];
-                continue;
             }
-        }
-
-        // Bold `**...**`
-        if let Some(after_stars) = rest.strip_prefix("**") {
-            if let Some(end_idx) = after_stars.find("**") {
-                let bold_span = &after_stars[..end_idx];
+            InlineToken::Bold(bold_span) => {
                 for word in bold_span.split_whitespace() {
                     ui.label(RichText::new(word).strong().color(pal.text_primary));
                 }
-                rest = &after_stars[end_idx + 2..];
-                continue;
+            }
+            InlineToken::Text(chunk) => {
+                for word in chunk.split_whitespace() {
+                    ui.label(RichText::new(word).color(pal.text_primary));
+                }
             }
         }
-
-        // Find next special delimiter (`[`, `` ` ``, `**`)
-        let next_special = [
-            rest.find('`'),
-            rest.find("**"),
-            rest[1..].find('[').map(|p| p + 1),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(rest.len());
-
-        let chunk = &rest[..next_special];
-        for word in chunk.split_whitespace() {
-            ui.label(RichText::new(word).color(pal.text_primary));
-        }
-        rest = &rest[next_special..];
     }
 }
 
