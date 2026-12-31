@@ -78,8 +78,8 @@ fn main() {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Tri-Model AI Studio")
         .with_app_id("dev.trimodel.studio")
-        .with_inner_size([1420.0, 880.0])
-        .with_min_inner_size([960.0, 620.0])
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([920.0, 600.0])
         .with_icon(build_eframe_icon_data());
 
     let native_options = eframe::NativeOptions {

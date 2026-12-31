@@ -756,4 +756,262 @@ pub fn broken() {
         assert!(detail.starts_with("HTTP 500:"));
         assert!(detail.ends_with("..."));
     }
+
+    #[test]
+    fn gui_buttons_open_all_dialogs_under_macos_dual_display_pointer_glitches() {
+        let dir = temp_test_dir("gui-hit");
+        std::env::set_var("TRIMODEL_HOME", &dir);
+        let mut app = crate::gui::TriModelStudioApp::new(None);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let find_node_rect =
+            |ak: &egui::accesskit::TreeUpdate, needle: &str| -> Option<egui::Rect> {
+                for (_id, node) in &ak.nodes {
+                    if node.role() == egui::accesskit::Role::Button {
+                        if let Some(label) = node.label() {
+                            if label == needle || label.contains(needle) {
+                                if let Some(b) = node.bounds() {
+                                    return Some(egui::Rect::from_min_max(
+                                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+        // 1. Verify zero button overlap on both MacBook Air Retina logical viewport (1240x800) and narrow (980x680)
+        for viewport_size in [egui::vec2(980.0, 680.0), egui::vec2(1240.0, 800.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), viewport_size);
+            let mut last_out = None;
+            for _ in 0..2 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                app.sanitize_raw_input(&mut input);
+                last_out = Some(ctx.run(input, |ctx| app.render_ui(ctx)));
+            }
+            let ak = last_out
+                .unwrap()
+                .platform_output
+                .accesskit_update
+                .expect("accesskit tree");
+
+            let tracked_buttons = [
+                "Claude (",
+                "ChatGPT (",
+                "Gemini (",
+                "⚙ Configure Models",
+                "🌐 SSH Remote",
+                "🛡 Skills & Settings",
+                "📂 Open Folder...",
+                "🖥 Finder...",
+                "🌐 SSH Mount...",
+                "➕ Add File...",
+                "➕ Snippet",
+            ];
+            let mut rects: Vec<(&str, egui::Rect)> = Vec::new();
+            for name in tracked_buttons {
+                let r = find_node_rect(&ak, name)
+                    .unwrap_or_else(|| panic!("Missing button '{name}' at {viewport_size:?}"));
+                assert!(
+                    screen.contains_rect(r.shrink(1.0)),
+                    "Button '{name}' rect {r:?} fell outside viewport {screen:?}"
+                );
+                for (prev_name, prev_r) in &rects {
+                    let overlap = prev_r.intersect(r);
+                    assert!(
+                        overlap.width() <= 1.0 || overlap.height() <= 1.0,
+                        "Buttons '{prev_name}' ({prev_r:?}) and '{name}' ({r:?}) overlap at {viewport_size:?}"
+                    );
+                }
+                rects.push((name, r));
+            }
+        }
+
+        // 2. Simulate macOS dual-monitor (-2560px stray PointerMoved + PointerGone between mouseDown and mouseUp)
+        // on every dialog-opening button and verify each modal window opens in the foreground!
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1240.0, 800.0));
+        let click_with_macos_dual_monitor_glitch =
+            |app: &mut crate::gui::TriModelStudioApp, pos: egui::Pos2| -> egui::accesskit::TreeUpdate {
+                let glitched_pos = egui::pos2(pos.x - 2560.0, pos.y);
+
+                let mut down_input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        // Stray winit multi-display CursorMoved + CursorLeft while mouse button is held
+                        egui::Event::PointerMoved(glitched_pos),
+                        egui::Event::PointerGone,
+                    ],
+                    ..Default::default()
+                };
+                app.sanitize_raw_input(&mut down_input);
+                let _ = ctx.run(down_input, |ctx| app.render_ui(ctx));
+
+                let mut up_input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerButton {
+                        pos: glitched_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                };
+                app.sanitize_raw_input(&mut up_input);
+                let _ = ctx.run(up_input, |ctx| app.render_ui(ctx));
+
+                // Settle frame so newly opened window emits full AccessKit nodes
+                let mut settle = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                app.sanitize_raw_input(&mut settle);
+                ctx.run(settle, |ctx| app.render_ui(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("accesskit tree")
+            };
+
+        let baseline_ak = {
+            let mut inp = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            app.sanitize_raw_input(&mut inp);
+            ctx.run(inp, |ctx| app.render_ui(ctx))
+                .platform_output
+                .accesskit_update
+                .expect("accesskit")
+        };
+
+        let has_onscreen_window =
+            |ak: &egui::accesskit::TreeUpdate, needle: &str, viewport: egui::Rect| -> bool {
+                ak.nodes.iter().any(|(_id, n)| {
+                    n.label()
+                        .map(|l| l.contains(needle))
+                        .unwrap_or(false)
+                        && n.bounds()
+                            .map(|b| {
+                                let r = egui::Rect::from_min_max(
+                                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                                );
+                                r.width() > 40.0
+                                    && r.height() > 10.0
+                                    && viewport.intersects(r)
+                            })
+                            .unwrap_or(false)
+                })
+            };
+
+        let settle_frame = |app: &mut crate::gui::TriModelStudioApp| {
+            let mut inp = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            app.sanitize_raw_input(&mut inp);
+            let _ = ctx.run(inp, |ctx| app.render_ui(ctx));
+        };
+
+        // Case A: Top bar "⚙ Configure Models"
+        let cfg_pos = find_node_rect(&baseline_ak, "⚙ Configure Models")
+            .unwrap()
+            .center();
+        let ak_models = click_with_macos_dual_monitor_glitch(&mut app, cfg_pos);
+        assert!(app.models_dlg.open, "Configure Models dialog failed to open");
+        assert!(has_onscreen_window(
+            &ak_models,
+            "Configure AI Models (Claude · ChatGPT · Gemini)",
+            screen
+        ));
+        app.models_dlg.open = false;
+        settle_frame(&mut app);
+
+        // Case B: Top bar clickable provider pill "Gemini ("
+        let gem_pos = find_node_rect(&baseline_ak, "Gemini (").unwrap().center();
+        let _ = click_with_macos_dual_monitor_glitch(&mut app, gem_pos);
+        assert!(app.models_dlg.open, "Clicking Gemini pill failed to open Models dialog");
+        assert_eq!(app.models_dlg.selected_provider, ModelProviderType::Gemini);
+        app.models_dlg.open = false;
+        settle_frame(&mut app);
+
+        // Case C: Top bar "🌐 SSH Remote"
+        let ssh_pos = find_node_rect(&baseline_ak, "🌐 SSH Remote")
+            .unwrap()
+            .center();
+        let ak_ssh = click_with_macos_dual_monitor_glitch(&mut app, ssh_pos);
+        assert!(app.ssh_dlg.open, "SSH Remote dialog failed to open");
+        assert!(has_onscreen_window(
+            &ak_ssh,
+            "Mount Remote Directory via SSH",
+            screen
+        ));
+        app.ssh_dlg.open = false;
+        settle_frame(&mut app);
+
+        // Case D: Top bar "🛡 Skills & Settings"
+        let skills_pos = find_node_rect(&baseline_ak, "🛡 Skills & Settings")
+            .unwrap()
+            .center();
+        let ak_skills = click_with_macos_dual_monitor_glitch(&mut app, skills_pos);
+        assert!(app.skills_dlg.open, "Skills & Settings dialog failed to open");
+        assert!(has_onscreen_window(
+            &ak_skills,
+            "Verification Skills, Testing & Engine Budgets",
+            screen
+        ));
+        app.skills_dlg.open = false;
+        settle_frame(&mut app);
+
+        // Case E: Left sidebar "📂 Open Folder..."
+        let folder_pos = find_node_rect(&baseline_ak, "📂 Open Folder...")
+            .unwrap()
+            .center();
+        let ak_folder = click_with_macos_dual_monitor_glitch(&mut app, folder_pos);
+        assert!(app.local_browser.open, "Local folder browser failed to open");
+        assert!(has_onscreen_window(
+            &ak_folder,
+            "Select Local Workspace Directory",
+            screen
+        ));
+        app.local_browser.open = false;
+        settle_frame(&mut app);
+
+        // Case F: Left sidebar "➕ Snippet"
+        let snip_pos = find_node_rect(&baseline_ak, "➕ Snippet")
+            .unwrap()
+            .center();
+        let ak_snip = click_with_macos_dual_monitor_glitch(&mut app, snip_pos);
+        assert!(app.snippet_dlg.open, "Snippet dialog failed to open");
+        assert!(has_onscreen_window(&ak_snip, "Attach Code Snippet", screen));
+        app.snippet_dlg.open = false;
+        settle_frame(&mut app);
+
+        // Case G: Central Welcome Card "⚙ Setup AI Models..."
+        let welcome_cfg_pos = find_node_rect(&baseline_ak, "⚙ Setup AI Models...")
+            .unwrap()
+            .center();
+        let _ = click_with_macos_dual_monitor_glitch(&mut app, welcome_cfg_pos);
+        assert!(
+            app.models_dlg.open,
+            "Welcome card Setup AI Models button failed to open Models dialog"
+        );
+        app.models_dlg.open = false;
+        settle_frame(&mut app);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

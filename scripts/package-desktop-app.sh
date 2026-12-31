@@ -69,6 +69,8 @@ if [[ "$UNAME_S" == "Darwin" ]]; then
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
 </dict>
 </plist>
 EOF
@@ -87,6 +89,7 @@ else
   echo "==> Assembling native Linux desktop bundle ($OUT_DIR/$APP_BIN_NAME — 100% Pure Rust ELF, zero Java)..."
   BUNDLE_DIR="$OUT_DIR/$APP_BIN_NAME"
   mkdir -p "$BUNDLE_DIR"
+  rm -f "$BUNDLE_DIR/$APP_BIN_NAME"
   cp "$NATIVE_BIN" "$BUNDLE_DIR/$APP_BIN_NAME"
   chmod +x "$BUNDLE_DIR/$APP_BIN_NAME"
   cp "$ICON_PNG" "$BUNDLE_DIR/$APP_BIN_NAME.png"

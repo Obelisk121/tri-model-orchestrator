@@ -52,8 +52,54 @@ rm -f "$OUT_BIN"
 cp "$BUILT_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
 
-if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "$OUT_BIN" >/dev/null 2>&1 || true
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$OUT_BIN" >/dev/null 2>&1 || true
+  fi
+
+  # Also maintain an up-to-date macOS .app bundle so ./scripts/run-app.sh runs with
+  # CFBundlePackageType=APPL (Role: Foreground) and NSHighResolutionCapable=true across mixed Retina/QHD displays.
+  APP_BUNDLE="$ROOT_DIR/build/native-app/Tri-Model AI Studio.app"
+  mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+  rm -f "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+  cp "$OUT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+  chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+
+  cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Tri-Model AI Studio</string>
+  <key>CFBundleDisplayName</key>
+  <string>Tri-Model AI Studio</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.obelisk121.trimodel.studio</string>
+  <key>CFBundleVersion</key>
+  <string>${APP_VERSION}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${APP_VERSION}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleExecutable</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>TriModel.icns</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/$APP_NAME" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+  fi
 fi
 
 BIN_SIZE="$(du -h "$OUT_BIN" | awk '{print $1}')"

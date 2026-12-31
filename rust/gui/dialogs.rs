@@ -45,6 +45,9 @@ pub enum DialogAsyncEvent {
     SshTestFinished(Result<String, String>),
     SshBrowseFinished(Result<RemoteBrowseResult, String>),
     SshMountFinished(Result<ActiveSshMount, String>),
+    LocalFolderPicked(PathBuf),
+    FilesAttached(Vec<PathBuf>),
+    SshKeyPicked(PathBuf),
 }
 
 pub struct ModelsDialogState {
@@ -153,8 +156,21 @@ pub fn render_models_dialog(
     let mut close_clicked = false;
     egui::Window::new("⚙ Configure AI Models (Claude · ChatGPT · Gemini)")
         .open(&mut keep_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .fade_out(false)
         .resizable(true)
+        .vscroll(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+        .constrain(true)
         .default_width(680.0)
+        .max_height((ctx.screen_rect().height() - 100.0).max(340.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.5_f32, pal.accent)),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for prov in ModelProviderType::ALL {
@@ -694,8 +710,21 @@ pub fn render_ssh_mount_dialog(
 
     egui::Window::new("🌐 Mount Remote Directory via SSH")
         .open(&mut keep_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .fade_out(false)
         .resizable(true)
+        .vscroll(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+        .constrain(true)
         .default_width(660.0)
+        .max_height((ctx.screen_rect().height() - 100.0).max(340.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.5_f32, pal.accent)),
+        )
         .show(ctx, |ui| {
             // Active mount status banner
             if let Some(active) = ssh_service.active_mount() {
@@ -883,9 +912,14 @@ pub fn render_ssh_mount_dialog(
                                 .hint_text("~/.ssh/id_ed25519 (leave empty for default SSH agent/config)"),
                         );
                         if ui.button("Browse Key...").clicked() {
-                            if let Some(f) = rfd::FileDialog::new().pick_file() {
-                                dlg.draft.identity_file = f.to_string_lossy().to_string();
-                            }
+                            let tx_k = tx.clone();
+                            let ctx_k = ctx.clone();
+                            std::thread::spawn(move || {
+                                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                    let _ = tx_k.send(DialogAsyncEvent::SshKeyPicked(f));
+                                    ctx_k.request_repaint();
+                                }
+                            });
                         }
                     });
                     ui.end_row();
@@ -1114,7 +1148,7 @@ pub fn render_skills_settings_dialog(
     ctx: &Context,
     dlg: &mut SkillsDialogState,
     config_store: &mut StudioConfigStore,
-    _pal: &StudioPalette,
+    pal: &StudioPalette,
 ) {
     if !dlg.open {
         return;
@@ -1125,8 +1159,21 @@ pub fn render_skills_settings_dialog(
 
     egui::Window::new("🛡 Verification Skills, Testing & Engine Budgets")
         .open(&mut keep_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .fade_out(false)
         .resizable(true)
+        .vscroll(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+        .constrain(true)
         .default_width(580.0)
+        .max_height((ctx.screen_rect().height() - 100.0).max(340.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.5_f32, pal.accent)),
+        )
         .show(ctx, |ui| {
             let st = &mut config_store.state;
 
@@ -1263,6 +1310,7 @@ pub fn render_skills_settings_dialog(
 pub fn render_snippet_dialog(
     ctx: &Context,
     dlg: &mut SnippetDialogState,
+    pal: &StudioPalette,
 ) -> Option<(String, String, String)> {
     if !dlg.open {
         return None;
@@ -1273,8 +1321,21 @@ pub fn render_snippet_dialog(
 
     egui::Window::new("➕ Attach Code Snippet")
         .open(&mut keep_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .fade_out(false)
         .resizable(true)
+        .vscroll(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+        .constrain(true)
         .default_width(500.0)
+        .max_height((ctx.screen_rect().height() - 100.0).max(340.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.5_f32, pal.accent)),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Label / Filename:");
@@ -1326,9 +1387,19 @@ pub fn render_protected_confirm_modal(
     }
     let mut decision = None;
     egui::Window::new("⚠ Confirm Protected Configuration File Edits")
+        .order(egui::Order::Foreground)
         .collapsible(false)
+        .fade_out(false)
         .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+        .constrain(true)
         .default_width(480.0)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.5_f32, pal.warning)),
+        )
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(

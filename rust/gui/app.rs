@@ -92,12 +92,12 @@ struct PendingApprovalBanner {
     reply_tx: SyncSender<ApprovalDecision>,
 }
 
-struct LocalFolderBrowserModal {
-    open: bool,
-    current_dir: PathBuf,
-    parent_dir: Option<PathBuf>,
-    entries: Vec<DirectoryEntry>,
-    error: String,
+pub struct LocalFolderBrowserModal {
+    pub open: bool,
+    pub current_dir: PathBuf,
+    pub parent_dir: Option<PathBuf>,
+    pub entries: Vec<DirectoryEntry>,
+    pub error: String,
 }
 
 impl Default for LocalFolderBrowserModal {
@@ -148,12 +148,16 @@ pub struct TriModelStudioApp {
     pub skills_dlg: SkillsDialogState,
     pub snippet_dlg: SnippetDialogState,
     pub protected_modal: ProtectedConfirmModal,
-    local_browser: LocalFolderBrowserModal,
+    pub local_browser: LocalFolderBrowserModal,
 
     engine_tx: Sender<EngineUiEvent>,
     engine_rx: Receiver<EngineUiEvent>,
     dlg_tx: Sender<DialogAsyncEvent>,
     dlg_rx: Receiver<DialogAsyncEvent>,
+
+    // Multi-monitor pointer event sanitizer (guards against macOS winit stray -2560px CursorMoved / PointerGone during clicks)
+    last_valid_pointer_pos: Option<egui::Pos2>,
+    active_press_origin: Option<(egui::Pos2, Instant)>,
 }
 
 impl TriModelStudioApp {
@@ -214,6 +218,8 @@ impl TriModelStudioApp {
             engine_rx,
             dlg_tx,
             dlg_rx,
+            last_valid_pointer_pos: None,
+            active_press_origin: None,
         };
 
         // Restore most recent turn if available
@@ -973,6 +979,30 @@ impl TriModelStudioApp {
                         }
                     }
                 }
+                DialogAsyncEvent::LocalFolderPicked(folder) => {
+                    self.local_browser.open = false;
+                    self.set_workspace_folder(folder);
+                }
+                DialogAsyncEvent::FilesAttached(files) => {
+                    for f in files {
+                        if let Ok(content) = fs::read_to_string(&f) {
+                            let label = f
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            self.attachments
+                                .push(ContextAttachment::from_file(label, &f, content));
+                        }
+                    }
+                    self.status_line = format!(
+                        "{} file(s) attached to prompt context.",
+                        self.attachments.len()
+                    );
+                }
+                DialogAsyncEvent::SshKeyPicked(key_path) => {
+                    self.ssh_dlg.draft.identity_file = key_path.to_string_lossy().to_string();
+                }
             }
         }
     }
@@ -1161,11 +1191,6 @@ impl TriModelStudioApp {
     }
 
     fn open_local_folder_picker(&mut self) {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            self.set_workspace_folder(folder);
-            return;
-        }
-        // Fallback in-app folder browser if OS dialog was cancelled or unavailable in headless X11
         let start_dir = if !self.config_store.state.workspace_root.trim().is_empty() {
             PathBuf::from(self.config_store.state.workspace_root.trim())
         } else {
@@ -1173,6 +1198,46 @@ impl TriModelStudioApp {
         };
         self.navigate_local_browser(&start_dir);
         self.local_browser.open = true;
+    }
+
+    fn spawn_os_folder_picker(&self, ctx: &egui::Context) {
+        let tx = self.dlg_tx.clone();
+        let egui_ctx = ctx.clone();
+        let start_dir = if !self.config_store.state.workspace_root.trim().is_empty() {
+            Some(PathBuf::from(self.config_store.state.workspace_root.trim()))
+        } else {
+            dirs::home_dir()
+        };
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(d) = start_dir.filter(|p| p.is_dir()) {
+                dlg = dlg.set_directory(d);
+            }
+            if let Some(folder) = dlg.pick_folder() {
+                let _ = tx.send(DialogAsyncEvent::LocalFolderPicked(folder));
+                egui_ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_os_file_picker(&self, ctx: &egui::Context) {
+        let tx = self.dlg_tx.clone();
+        let egui_ctx = ctx.clone();
+        let start_dir = if !self.config_store.state.workspace_root.trim().is_empty() {
+            Some(PathBuf::from(self.config_store.state.workspace_root.trim()))
+        } else {
+            dirs::home_dir()
+        };
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(d) = start_dir.filter(|p| p.is_dir()) {
+                dlg = dlg.set_directory(d);
+            }
+            if let Some(files) = dlg.pick_files() {
+                let _ = tx.send(DialogAsyncEvent::FilesAttached(files));
+                egui_ctx.request_repaint();
+            }
+        });
     }
 
     fn navigate_local_browser(&mut self, dir: &Path) {
@@ -1194,23 +1259,41 @@ impl TriModelStudioApp {
             return;
         }
         let mut keep_open = true;
+        let mut close_clicked = false;
         let mut chosen_dir: Option<PathBuf> = None;
         let mut nav_dir: Option<PathBuf> = None;
+        let mut launch_os_finder = false;
 
         egui::Window::new("📂 Select Local Workspace Directory")
             .open(&mut keep_open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .fade_out(false)
             .resizable(true)
-            .default_width(520.0)
+            .vscroll(true)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .constrain(true)
+            .default_width(560.0)
+            .max_height((ctx.screen_rect().height() - 100.0).max(340.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.5_f32, pal.accent)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(self.local_browser.current_dir.to_string_lossy())
                             .monospace()
                             .strong()
                             .color(pal.accent),
                     );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     if let Some(ref p) = self.local_browser.parent_dir {
-                        if ui.small_button("⬆ Up").clicked() {
+                        if ui.button("⬆ Parent Folder").clicked() {
                             nav_dir = Some(p.clone());
                         }
                     }
@@ -1227,6 +1310,18 @@ impl TriModelStudioApp {
                     {
                         chosen_dir = Some(self.local_browser.current_dir.clone());
                     }
+                    if ui
+                        .button("🖥 System Finder / OS Dialog...")
+                        .on_hover_text("Open native macOS Finder / OS directory chooser")
+                        .clicked()
+                    {
+                        launch_os_finder = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            close_clicked = true;
+                        }
+                    });
                 });
                 if !self.local_browser.error.is_empty() {
                     ui.label(RichText::new(&self.local_browser.error).color(pal.danger));
@@ -1234,7 +1329,7 @@ impl TriModelStudioApp {
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("local_dir_browser_scroll")
-                    .max_height(280.0)
+                    .max_height(300.0)
                     .show(ui, |ui| {
                         for entry in &self.local_browser.entries {
                             let icon = if entry.is_git_repo { "🌿 [git]" } else { "📁" };
@@ -1248,6 +1343,9 @@ impl TriModelStudioApp {
                     });
             });
 
+        if launch_os_finder {
+            self.spawn_os_folder_picker(ctx);
+        }
         if let Some(nd) = nav_dir {
             self.navigate_local_browser(&nd);
         }
@@ -1255,14 +1353,108 @@ impl TriModelStudioApp {
             self.set_workspace_folder(chosen);
             keep_open = false;
         }
-        if !keep_open {
+        if !keep_open || close_clicked {
             self.local_browser.open = false;
         }
     }
-}
 
-impl eframe::App for TriModelStudioApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    pub fn any_modal_open(&self) -> bool {
+        self.models_dlg.open
+            || self.ssh_dlg.open
+            || self.skills_dlg.open
+            || self.snippet_dlg.open
+            || self.protected_modal.open
+            || self.local_browser.open
+    }
+
+    /// Filters out stray out-of-window `PointerMoved` jumps (e.g. `-2560px` on secondary macOS
+    /// displays when `NSEvent::pressedMouseButtons() != 0` in `winit 0.30`) and stray `PointerGone`
+    /// events during active mouse presses so `egui` never cancels button clicks.
+    pub fn sanitize_raw_input(&mut self, raw_input: &mut egui::RawInput) {
+        let Some(screen) = raw_input.screen_rect else {
+            return;
+        };
+        let has_button_event = raw_input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerButton { .. }));
+
+        let old_events = std::mem::take(&mut raw_input.events);
+        let mut clean = Vec::with_capacity(old_events.len());
+
+        for ev in old_events {
+            match ev {
+                egui::Event::PointerMoved(pos) => {
+                    if screen.contains(pos) {
+                        self.last_valid_pointer_pos = Some(pos);
+                        clean.push(egui::Event::PointerMoved(pos));
+                    } else {
+                        let press_active = self
+                            .active_press_origin
+                            .map(|(_, t)| t.elapsed().as_millis() < 1500)
+                            .unwrap_or(false);
+                        let huge_jump = self
+                            .last_valid_pointer_pos
+                            .map(|lp| lp.distance(pos) > 350.0)
+                            .unwrap_or(false);
+                        if press_active || has_button_event || huge_jump {
+                            // Drop stray multi-display out-of-window CursorMoved glitch
+                            continue;
+                        }
+                        clean.push(egui::Event::PointerMoved(pos));
+                    }
+                }
+                egui::Event::PointerGone => {
+                    let press_active = self
+                        .active_press_origin
+                        .map(|(_, t)| t.elapsed().as_millis() < 1500)
+                        .unwrap_or(false);
+                    if press_active || has_button_event {
+                        continue;
+                    }
+                    clean.push(egui::Event::PointerGone);
+                }
+                egui::Event::PointerButton {
+                    mut pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    if !screen.contains(pos) {
+                        if let Some(valid) = self
+                            .active_press_origin
+                            .map(|(p, _)| p)
+                            .or(self.last_valid_pointer_pos)
+                        {
+                            if !pressed || valid.distance(pos) > 350.0 {
+                                pos = valid;
+                            }
+                        }
+                    } else {
+                        self.last_valid_pointer_pos = Some(pos);
+                    }
+
+                    if button == egui::PointerButton::Primary {
+                        if pressed && screen.contains(pos) {
+                            self.active_press_origin = Some((pos, Instant::now()));
+                        } else if !pressed {
+                            self.active_press_origin = None;
+                        }
+                    }
+                    clean.push(egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    });
+                }
+                other => clean.push(other),
+            }
+        }
+        raw_input.events = clean;
+    }
+
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.drain_async_events();
 
         let dark = self.is_dark();
@@ -1312,6 +1504,56 @@ impl eframe::App for TriModelStudioApp {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
+                let header_w = ui.available_width();
+                let mut open_models_for: Option<Option<ModelProviderType>> = None;
+                let mut open_ssh = false;
+                let mut open_skills = false;
+                let mut toggle_theme = false;
+
+                let render_top_action_buttons = |ui: &mut egui::Ui,
+                                                 open_models_for: &mut Option<Option<ModelProviderType>>,
+                                                 open_ssh: &mut bool,
+                                                 open_skills: &mut bool,
+                                                 toggle_theme: &mut bool,
+                                                 ssh_btn_text: &str,
+                                                 rtl: bool| {
+                    if rtl {
+                        let theme_label = if dark { "☀ Light" } else { "🌙 Dark" };
+                        if ui.button(theme_label).clicked() {
+                            *toggle_theme = true;
+                        }
+                        if ui.button("🛡 Skills & Settings").clicked() {
+                            *open_skills = true;
+                        }
+                        if ui.button(ssh_btn_text).clicked() {
+                            *open_ssh = true;
+                        }
+                        if ui.button("⚙ Configure Models").clicked() {
+                            *open_models_for = Some(None);
+                        }
+                    } else {
+                        if ui.button("⚙ Configure Models").clicked() {
+                            *open_models_for = Some(None);
+                        }
+                        if ui.button(ssh_btn_text).clicked() {
+                            *open_ssh = true;
+                        }
+                        if ui.button("🛡 Skills & Settings").clicked() {
+                            *open_skills = true;
+                        }
+                        let theme_label = if dark { "☀ Light" } else { "🌙 Dark" };
+                        if ui.button(theme_label).clicked() {
+                            *toggle_theme = true;
+                        }
+                    }
+                };
+
+                let ssh_btn_text = if let Some(active) = self.ssh_service.active_mount() {
+                    format!("🌐 SSH: {}", active.profile.effective_label())
+                } else {
+                    "🌐 SSH Remote".to_string()
+                };
+
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("⚡ Tri-Model AI Studio")
@@ -1328,7 +1570,7 @@ impl eframe::App for TriModelStudioApp {
 
                     ui.separator();
 
-                    // Live Model Status Pills
+                    // Live Model Status Pills (clickable -> opens Configure AI Models for that provider)
                     for prov in ModelProviderType::ALL {
                         let cfg = self.config_store.state.provider_config(prov);
                         let p_col = if cfg.enabled {
@@ -1346,38 +1588,83 @@ impl eframe::App for TriModelStudioApp {
                         } else {
                             format!("○ {} (off)", prov.short_name())
                         };
-                        draw_pill_badge(ui, &pill_txt, p_col, tint_bg(p_col, pal.dark));
+                        let pill_btn = egui::Button::new(
+                            RichText::new(&pill_txt).size(11.5).strong().color(p_col),
+                        )
+                        .fill(tint_bg(p_col, pal.dark))
+                        .stroke(Stroke::new(1.0_f32, p_col.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(10));
+                        if ui
+                            .add(pill_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Click to configure {} connection, CLI path, API key, or OAuth",
+                                prov.full_name()
+                            ))
+                            .clicked()
+                        {
+                            open_models_for = Some(Some(prov));
+                        }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if dark { "☀ Light" } else { "🌙 Dark" };
-                        if ui.button(theme_label).clicked() {
-                            self.config_store.state.dark_theme = Some(!dark);
-                            self.config_store.save_to_disk();
-                        }
-
-                        if ui.button("🛡 Skills & Settings").clicked() {
-                            self.skills_dlg.open = true;
-                        }
-
-                        let ssh_btn_text = if let Some(active) = self.ssh_service.active_mount() {
-                            format!("🌐 SSH: {}", active.profile.effective_label())
-                        } else {
-                            "🌐 SSH Remote".to_string()
-                        };
-                        if ui.button(ssh_btn_text).clicked() {
-                            self.ssh_dlg.open = true;
-                        }
-
-                        if ui.button("⚙ Configure Models").clicked() {
-                            self.models_dlg.open = true;
-                        }
-                    });
+                    if header_w >= 1140.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_top_action_buttons(
+                                ui,
+                                &mut open_models_for,
+                                &mut open_ssh,
+                                &mut open_skills,
+                                &mut toggle_theme,
+                                &ssh_btn_text,
+                                true,
+                            );
+                        });
+                    }
                 });
+
+                if header_w < 1140.0 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        render_top_action_buttons(
+                            ui,
+                            &mut open_models_for,
+                            &mut open_ssh,
+                            &mut open_skills,
+                            &mut toggle_theme,
+                            &ssh_btn_text,
+                            false,
+                        );
+                    });
+                }
+
+                if toggle_theme {
+                    self.config_store.state.dark_theme = Some(!dark);
+                    self.config_store.save_to_disk();
+                    ctx.request_repaint();
+                }
+                if open_skills {
+                    self.skills_dlg.open = true;
+                    ctx.request_repaint();
+                }
+                if open_ssh {
+                    self.ssh_dlg.open = true;
+                    ctx.request_repaint();
+                }
+                if let Some(maybe_prov) = open_models_for {
+                    if let Some(p) = maybe_prov {
+                        self.models_dlg.selected_provider = p;
+                    }
+                    self.models_dlg.open = true;
+                    ctx.request_repaint();
+                }
 
                 ui.add_space(5.0);
 
                 // Second Header Strip: Orchestration Workflow + Role Assignments + Send to Coder & Worktree
+                let mut trigger_approve = false;
+                let can_approve =
+                    !self.is_running && !self.current_approvable_markdown().trim().is_empty();
+
                 ui.horizontal_wrapped(|ui| {
                     let mut cfg_changed = false;
                     ui.label(RichText::new("Workflow:").color(pal.text_muted).strong());
@@ -1421,26 +1708,44 @@ impl eframe::App for TriModelStudioApp {
                         self.config_store.save_to_disk();
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_approve =
-                            !self.is_running && !self.current_approvable_markdown().trim().is_empty();
-                        if ui
-                            .add_enabled(
-                                can_approve,
-                                egui::Button::new(
-                                    RichText::new("✓ Send to Coder & Worktree")
-                                        .color(Color32::WHITE)
-                                        .strong(),
+                    if header_w >= 1160.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    can_approve,
+                                    egui::Button::new(
+                                        RichText::new("✓ Send to Coder & Worktree")
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(pal.success),
                                 )
-                                .fill(pal.success),
+                                .on_hover_text("Approve the visible output/audit/plan and let the Coder model generate & apply file diffs in your workspace or isolated Git worktree (Cmd/Ctrl+Shift+G)")
+                                .clicked()
+                            {
+                                trigger_approve = true;
+                            }
+                        });
+                    } else if ui
+                        .add_enabled(
+                            can_approve,
+                            egui::Button::new(
+                                RichText::new("✓ Send to Coder & Worktree")
+                                    .color(Color32::WHITE)
+                                    .strong(),
                             )
-                            .on_hover_text("Approve the visible output/audit/plan and let the Coder model generate & apply file diffs in your workspace or isolated Git worktree (Cmd/Ctrl+Shift+G)")
-                            .clicked()
-                        {
-                            self.start_approved_coder_pass(ctx);
-                        }
-                    });
+                            .fill(pal.success),
+                        )
+                        .on_hover_text("Approve the visible output/audit/plan and let the Coder model generate & apply file diffs in your workspace or isolated Git worktree (Cmd/Ctrl+Shift+G)")
+                        .clicked()
+                    {
+                        trigger_approve = true;
+                    }
                 });
+
+                if trigger_approve {
+                    self.start_approved_coder_pass(ctx);
+                }
             });
 
         // BOTTOM STATUS BAR
@@ -1589,34 +1894,36 @@ impl eframe::App for TriModelStudioApp {
                 ui.separator();
 
                 // 2. Workspace Directory & Context Attachments
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("📁 Workspace & Context").strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("🌐 SSH").clicked() {
-                            self.ssh_dlg.open = true;
-                        }
-                        if ui
-                            .small_button("📂 Browse")
-                            .on_hover_text("In-app folder navigator")
-                            .clicked()
-                        {
-                            let start = if !self.config_store.state.workspace_root.trim().is_empty()
-                            {
-                                PathBuf::from(self.config_store.state.workspace_root.trim())
-                            } else {
-                                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-                            };
-                            self.navigate_local_browser(&start);
-                            self.local_browser.open = true;
-                        }
-                        if ui.small_button("Open Folder...").clicked() {
-                            self.open_local_folder_picker();
-                        }
-                    });
+                ui.label(RichText::new("📁 Workspace & Context").strong());
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("📂 Open Folder...")
+                        .on_hover_text("Select local Git repository or workspace directory")
+                        .clicked()
+                    {
+                        self.open_local_folder_picker();
+                        ctx.request_repaint();
+                    }
+                    if ui
+                        .small_button("🖥 Finder...")
+                        .on_hover_text("Open native macOS Finder / OS directory dialog")
+                        .clicked()
+                    {
+                        self.spawn_os_folder_picker(ctx);
+                    }
+                    if ui
+                        .small_button("🌐 SSH Mount...")
+                        .on_hover_text("Mount remote directory over OpenSSH or SSHFS")
+                        .clicked()
+                    {
+                        self.ssh_dlg.open = true;
+                        ctx.request_repaint();
+                    }
                 });
 
                 let ws_display = if self.config_store.state.workspace_root.trim().is_empty() {
-                    "(No folder selected — click Open Folder or SSH)".to_string()
+                    "(No folder selected — click Open Folder or SSH Mount)".to_string()
                 } else {
                     self.config_store.state.workspace_root.clone()
                 };
@@ -1638,6 +1945,7 @@ impl eframe::App for TriModelStudioApp {
                             .effective_target_dir(&self.config_store.state.workspace_root);
                         if target.is_empty() {
                             self.open_local_folder_picker();
+                            ctx.request_repaint();
                         } else {
                             let (atts, summary) =
                                 collect_directory_snapshot(Path::new(&target), 28, 110_000);
@@ -1645,24 +1953,16 @@ impl eframe::App for TriModelStudioApp {
                             self.status_line = summary;
                         }
                     }
-                    if ui.small_button("➕ Add File...").clicked() {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            for f in files {
-                                if let Ok(content) = fs::read_to_string(&f) {
-                                    let label = f
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("file")
-                                        .to_string();
-                                    self.attachments.push(ContextAttachment::from_file(
-                                        label, &f, content,
-                                    ));
-                                }
-                            }
-                        }
+                    if ui
+                        .small_button("➕ Add File...")
+                        .on_hover_text("Attach specific source files from disk")
+                        .clicked()
+                    {
+                        self.spawn_os_file_picker(ctx);
                     }
                     if ui.small_button("➕ Snippet").clicked() {
                         self.snippet_dlg.open = true;
+                        ctx.request_repaint();
                     }
                     if !self.attachments.is_empty() && ui.small_button("✕ Clear").clicked() {
                         self.attachments.clear();
@@ -1875,15 +2175,39 @@ impl eframe::App for TriModelStudioApp {
                                 ui.ctx().copy_text(self.final_markdown.clone());
                             }
                         });
+                        let mut welcome_action = None;
                         egui::ScrollArea::vertical()
                             .id_salt("main_synthesis_scroll")
                             .show(ui, |ui| {
                                 if self.final_markdown.trim().is_empty() {
-                                    render_empty_welcome(ui, &pal);
+                                    welcome_action = render_empty_welcome(ui, &pal);
                                 } else {
                                     render_markdown(ui, "final_syn", &self.final_markdown, &pal);
                                 }
                             });
+                        if let Some(act) = welcome_action {
+                            match act {
+                                WelcomeAction::ConfigureModels => {
+                                    self.models_dlg.open = true;
+                                    ctx.request_repaint();
+                                }
+                                WelcomeAction::OpenLocalFolder => {
+                                    self.open_local_folder_picker();
+                                    ctx.request_repaint();
+                                }
+                                WelcomeAction::OpenFinder => {
+                                    self.spawn_os_folder_picker(ctx);
+                                }
+                                WelcomeAction::MountSsh => {
+                                    self.ssh_dlg.open = true;
+                                    ctx.request_repaint();
+                                }
+                                WelcomeAction::OpenSkills => {
+                                    self.skills_dlg.open = true;
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
                     }
                     MainTab::Timeline => {
                         egui::ScrollArea::vertical()
@@ -2149,7 +2473,19 @@ impl eframe::App for TriModelStudioApp {
                 }
             });
 
-        // MODAL WINDOWS
+        // MODAL WINDOWS (Order::Foreground above a subtle Order::Middle backdrop scrim)
+        if self.any_modal_open() {
+            let scrim_layer = egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("studio_modal_backdrop_scrim"),
+            );
+            ctx.layer_painter(scrim_layer).rect_filled(
+                ctx.screen_rect(),
+                0.0,
+                Color32::from_black_alpha(if dark { 140 } else { 95 }),
+            );
+        }
+
         render_models_dialog(
             ctx,
             &mut self.models_dlg,
@@ -2170,7 +2506,9 @@ impl eframe::App for TriModelStudioApp {
             self.refresh_workspace_and_worktrees();
         }
         render_skills_settings_dialog(ctx, &mut self.skills_dlg, &mut self.config_store, &pal);
-        if let Some((title, lang, content)) = render_snippet_dialog(ctx, &mut self.snippet_dlg) {
+        if let Some((title, lang, content)) =
+            render_snippet_dialog(ctx, &mut self.snippet_dlg, &pal)
+        {
             self.attachments.push(ContextAttachment {
                 label: title.clone(),
                 file_path: title,
@@ -2188,6 +2526,16 @@ impl eframe::App for TriModelStudioApp {
             }
         }
         self.render_local_folder_browser_modal(ctx, &pal);
+    }
+}
+
+impl eframe::App for TriModelStudioApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.sanitize_raw_input(raw_input);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 }
 
@@ -2231,7 +2579,17 @@ fn render_provider_stream_tab(
         });
 }
 
-fn render_empty_welcome(ui: &mut egui::Ui, pal: &StudioPalette) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WelcomeAction {
+    ConfigureModels,
+    OpenLocalFolder,
+    OpenFinder,
+    MountSsh,
+    OpenSkills,
+}
+
+fn render_empty_welcome(ui: &mut egui::Ui, pal: &StudioPalette) -> Option<WelcomeAction> {
+    let mut action = None;
     ui.add_space(24.0);
     egui::Frame::new()
         .fill(pal.bg_panel)
@@ -2255,12 +2613,42 @@ fn render_empty_welcome(ui: &mut egui::Ui, pal: &StudioPalette) {
             ui.add_space(10.0);
             for bullet in [
                 "1. Click '⚙ Configure Models' to verify signed-in CLIs (`claude`, `codex`, `agy`), REST API keys, or OAuth 2.0 PKCE.",
-                "2. Select a local Git repo via 'Open Folder...' or mount a remote Linux/macOS directory via '🌐 SSH Remote'.",
+                "2. Select a local Git repo via '📂 Open Folder...' or mount a remote Linux/macOS directory via '🌐 SSH Remote'.",
                 "3. Run Role Pipeline, Iterative Consensus Review, Parallel Council, Deep Code Audit, or Side-by-Side Compare.",
                 "4. Click '✓ Send to Coder & Worktree' to apply approved plans in an isolated Git worktree with live diffs & 1-click Undo.",
             ] {
                 ui.label(RichText::new(bullet).color(pal.text_primary));
                 ui.add_space(3.0);
             }
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("⚙ Setup AI Models...")
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(pal.accent),
+                    )
+                    .clicked()
+                {
+                    action = Some(WelcomeAction::ConfigureModels);
+                }
+                if ui.button("📂 Choose Local Repo...").clicked() {
+                    action = Some(WelcomeAction::OpenLocalFolder);
+                }
+                if ui.button("🖥 macOS Finder / OS Dialog...").clicked() {
+                    action = Some(WelcomeAction::OpenFinder);
+                }
+                if ui.button("🌐 Connect SSH Folder...").clicked() {
+                    action = Some(WelcomeAction::MountSsh);
+                }
+                if ui.button("🛡 Skills & Guardrails...").clicked() {
+                    action = Some(WelcomeAction::OpenSkills);
+                }
+            });
         });
+    action
 }
